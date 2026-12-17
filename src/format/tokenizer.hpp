@@ -1,0 +1,46 @@
+#pragma once
+// Byte-level BPE tokenizer matching HF `tokenizers` semantics for glm5_next:
+// pre-tokenizer = regex split (GPT-4/Qwen style) then GPT-2 byte remap,
+// model = BPE with ignore_merges, plus added special tokens.
+
+#include "format/gguf.hpp"
+#include "format/json.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace f8 {
+
+struct Tokenizer {
+    std::unordered_map<std::string, int32_t> vocab;      // remapped token -> id
+    std::vector<std::string> id_to_token;                // id -> token string
+    std::unordered_map<uint64_t, int32_t> merge_rank;    // pack(a,b) -> rank
+    std::unordered_map<std::string, int32_t> special;    // added special tokens
+    int32_t eos_id = -1;
+
+    // Load from a HF tokenizer.json or directly from GGUF metadata.
+    static Tokenizer from_json_file(const std::string& path);
+    static Tokenizer from_json(const json::Value& v);
+    static Tokenizer from_gguf(const GgufFile& g);
+
+    // Encode: special tokens split greedily (longest first), then regex
+    // pre-tokenization, byte remap, BPE.
+    std::vector<int32_t> encode(const std::string& text) const;
+    // Decode ids back to text (byte-level inverse).
+    std::string decode(const std::vector<int32_t>& ids) const;
+
+    // segment text into pre-tokenizer pieces (exposed for tests)
+    std::vector<std::string> pre_tokenize(const std::string& text) const;
+    // byte-remap a UTF-8 string into the GPT-2 byte alphabet
+    static std::string byte_remap(const std::string& utf8);
+    static std::string byte_unmap(const std::string& remapped);
+    // greedy BPE on an already-remapped piece
+    std::vector<std::string> bpe(const std::string& piece) const;
+
+private:
+    void encode_plain(const std::string& text, std::vector<int32_t>& out) const;
+};
+
+}  // namespace f8

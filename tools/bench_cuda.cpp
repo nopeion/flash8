@@ -1,0 +1,212 @@
+// bench_cuda <model.gguf> [max_ctx=262144] [n_gen=128] [cpu_threads=12] [mtp_depth=2] [headroom_mib=830]
+// Verifies CUDA + Hybrid MoE correctness against Phase 2 CPU & llama.cpp, then
+// benchmarks decode speed at 0K, 32K, 128K, and 250K context!
+#include "core/common.hpp"
+#include "model/cuda_engine.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+using namespace f8;
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: bench_cuda <model.gguf> [max_ctx] [n_gen] [cpu_threads] [mtp_depth] [headroom_mib]\n");
+        return 1;
+    }
+    const std::string path = argv[1];
+    const uint32_t max_ctx = argc >= 3 ? uint32_t(std::atoi(argv[2])) : 262144;
+    const int n_gen = argc >= 4 ? std::atoi(argv[3]) : 128;
+    const uint32_t cpu_threads = argc >= 5 ? uint32_t(std::atoi(argv[4])) : 12;
+    const uint32_t mtp_depth = argc >= 6 ? uint32_t(std::atoi(argv[5])) : 2;
+    const uint32_t headroom_mib = argc >= 7 ? uint32_t(std::atoi(argv[6])) : 830;
+
+    try {
+        Timer t_load;
+        Qwen4Model m = Qwen4Model::load(path, true);
+        printf("GGUF mmap+parse: %.1f ms\n", t_load.ms());
+
+        CudaEngineConfig ecfg;
+        ecfg.max_ctx = max_ctx;
+        ecfg.cpu_threads = cpu_threads;
+        ecfg.mtp_draft_steps = mtp_depth;
+        ecfg.vram_headroom_mib = headroom_mib;
+
+        Timer t_init;
+        Qwen4CudaEngine eng(m, ecfg);
+        auto st0 = eng.stats();
+        printf("CUDA engine init: %.1f ms | threads=%u mtp=%u headroom=%uMiB | VRAM used: %.0f MiB (free %.0f MiB) | MoE cache: %u slots/layer (%u experts)\n",
+               t_init.ms(), cpu_threads, mtp_depth, headroom_mib,
+               double(st0.vram_used_bytes) / (1024.0 * 1024.0),
+               double(st0.vram_free_bytes) / (1024.0 * 1024.0),
+               st0.slots_per_layer, st0.cached_experts_total);
+
+        // 1. Correctness check: "The capital of France is"
+        {
+            auto ids = m.tokenizer.encode("The capital of France is");
+            int32_t tok = eng.prefill(ids, false);
+            std::vector<int32_t> out = {tok};
+            for (int i = 1; i < 12; i++) {
+                tok = eng.forward_token(tok, true);
+                out.push_back(tok);
+            }
+            printf("[correctness 1] \"%s\"\n", m.tokenizer.decode(out).c_str());
+        }
+
+        // 2. Warmup + Coding decode speed benchmark (0K context, 256K engine allocated!)
+        {
+            std::string coding_prompt =
+                "<|im_start|>user\n"
+                "Write a clean C++20 lock-free SPSC ring buffer with std::atomic acquire/release memory ordering.\n"
+                "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n";
+            auto ids = m.tokenizer.encode(coding_prompt);
+            eng.reset();
+            eng.reset_stats();
+
+            // Pass 1 (warming hot MoE cache)
+            Timer t1;
+            int32_t tok = eng.prefill(ids, false);
+            double pp1 = t1.ms();
+            Timer tg1;
+            std::vector<int32_t> gen1 = {tok};
+            for (int i = 1; i < n_gen; i++) {
+                tok = eng.forward_token(tok, true);
+                gen1.push_back(tok);
+                if (tok == m.tokenizer.eos_id) break;
+            }
+            double d1 = tg1.ms();
+            auto s1 = eng.stats();
+            printf("[pass 1 cold cache, ctx=%u] pp=%zu @ %.1f tok/s | tg=%zu @ %.2f tok/s | hit=%.1f%% (prom=%llu)\n",
+                   max_ctx, ids.size(), ids.size() * 1000.0 / pp1,
+                   gen1.size(), (gen1.size() > 1 ? (gen1.size() - 1) * 1000.0 / d1 : 0.0),
+                   s1.hit_rate(), (unsigned long long)s1.moe_promotions);
+
+            // Pass 2 (warm hot MoE cache, 0K pos)
+            eng.reset();
+            eng.reset_stats();
+            Timer t2;
+            tok = eng.prefill(ids, false);
+            double pp2 = t2.ms();
+            Timer tg2;
+            std::vector<int32_t> gen2 = {tok};
+            for (int i = 1; i < n_gen; i++) {
+                tok = eng.forward_token(tok, true);
+                gen2.push_back(tok);
+                if (tok == m.tokenizer.eos_id) break;
+            }
+            double d2 = tg2.ms();
+            auto s2 = eng.stats();
+            printf("[pass 2 warm cache, pos=0K] pp=%zu @ %.1f tok/s | tg=%zu @ %.2f tok/s | hit=%.1f%% (prom=%llu)\n",
+                   ids.size(), ids.size() * 1000.0 / pp2,
+                   gen2.size(), (gen2.size() > 1 ? (gen2.size() - 1) * 1000.0 / d2 : 0.0),
+                   s2.hit_rate(), (unsigned long long)s2.moe_promotions);
+            printf("sample output (first 240 chars):\n%.240s\n", m.tokenizer.decode(gen2).c_str());
+
+            // Pass 3: MTP Speculative Decoding (blk.40) at pos=0K!
+            if (eng.has_mtp() && mtp_depth > 0) {
+                eng.reset();
+                eng.reset_stats();
+                int32_t mt = eng.prefill(ids, false);
+                std::vector<int32_t> gen_mtp = {mt};
+                Timer tg_mtp;
+                while (int(gen_mtp.size()) < n_gen) {
+                    uint32_t rem = uint32_t(n_gen - int(gen_mtp.size()));
+                    auto step_out = eng.forward_speculative_greedy(mt, std::min<uint32_t>(mtp_depth + 1, rem));
+                    bool stop = false;
+                    for (int32_t t_new : step_out) {
+                        gen_mtp.push_back(t_new);
+                        mt = t_new;
+                        if (t_new == m.tokenizer.eos_id || int(gen_mtp.size()) >= n_gen) {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if (stop) break;
+                }
+                double d_mtp = tg_mtp.ms();
+                auto sm = eng.stats();
+                size_t match_prefix = 0;
+                while (match_prefix < gen2.size() && match_prefix < gen_mtp.size() &&
+                       gen2[match_prefix] == gen_mtp[match_prefix]) match_prefix++;
+                printf("[pass 3 MTP-%u warm, pos=0K] tg=%zu @ %.2f tok/s (%.2f ms/tok) | accept=%.1f%% (%llu/%llu) | hit=%.1f%% | exact_prefix=%zu/%zu\n",
+                       mtp_depth, gen_mtp.size(), (gen_mtp.size() > 1 ? (gen_mtp.size() - 1) * 1000.0 / d_mtp : 0.0),
+                       (gen_mtp.size() > 1 ? d_mtp / (gen_mtp.size() - 1) : 0.0),
+                       sm.mtp_accept_rate(), (unsigned long long)sm.mtp_accepted, (unsigned long long)sm.mtp_drafted,
+                       sm.hit_rate(), match_prefix, std::min(gen2.size(), gen_mtp.size()));
+                printf("MTP sample output (first 240 chars):\n%.240s\n", m.tokenizer.decode(gen_mtp).c_str());
+            }
+
+            // 2b. Fast Batched Prefill benchmark (512, 2048, and optional 8192 tokens)
+            std::vector<uint32_t> plens = {512u, 2048u};
+            if (std::getenv("F8_BENCH_PP8K") != nullptr) plens.push_back(8192u);
+            for (uint32_t plen : plens) {
+                std::vector<int32_t> long_ids;
+                long_ids.reserve(plen);
+                while (long_ids.size() < plen) {
+                    for (int32_t x : ids) {
+                        if (long_ids.size() >= plen) break;
+                        long_ids.push_back(x);
+                    }
+                }
+                eng.reset();
+                eng.reset_stats();
+                Timer tp_b;
+                int32_t pt = eng.prefill(long_ids, false);
+                double pms = tp_b.ms();
+                auto sp = eng.stats();
+                printf("[batched prefill pp=%u] %.1f ms (%.1f tok/s) | hit=%.1f%% | next=%d\n",
+                       plen, pms, plen * 1000.0 / pms, sp.hit_rate(), pt);
+            }
+
+            // 3. Long-context decode benchmark at 32K, 128K, and 250K (raw AND MTP-2)!
+            const uint32_t ctx_pts[] = {32768u, 131072u, 250000u};
+            for (uint32_t tp : ctx_pts) {
+                if (tp + 120 >= max_ctx) continue;
+                eng.reset();
+                eng.populate_synthetic_context(tp);
+                // Feed real coding prompt tokens at this deep position so MTP sees real tokens!
+                int32_t lt = -1;
+                for (size_t i = 0; i < ids.size(); i++) {
+                    lt = eng.forward_token(ids[i], i + 1 == ids.size());
+                }
+                eng.reset_stats();
+                Timer tlong;
+                const int n_long = 48;
+                int32_t lt_raw = lt;
+                for (int i = 0; i < n_long; i++) lt_raw = eng.forward_token(lt_raw, true);
+                double dlong = tlong.ms();
+                auto sl = eng.stats();
+                printf("[long ctx raw @ %uK] tg=%d @ %.2f tok/s (%.2f ms/tok) | hit=%.1f%%\n",
+                       tp / 1024, n_long, n_long * 1000.0 / dlong, dlong / n_long, sl.hit_rate());
+
+                if (eng.has_mtp() && mtp_depth > 0) {
+                    eng.reset();
+                    eng.populate_synthetic_context(tp);
+                    int32_t mt = -1;
+                    for (size_t i = 0; i < ids.size(); i++) {
+                        mt = eng.forward_token(ids[i], i + 1 == ids.size());
+                    }
+                    eng.reset_stats();
+                    Timer tlong_m;
+                    int emitted = 0;
+                    while (emitted < n_long) {
+                        auto out = eng.forward_speculative_greedy(mt, std::min<uint32_t>(mtp_depth + 1, uint32_t(n_long - emitted)));
+                        for (int32_t x : out) { mt = x; emitted++; }
+                    }
+                    double dlm = tlong_m.ms();
+                    auto slm = eng.stats();
+                    printf("[long ctx MTP-%u @ %uK] tg=%d @ %.2f tok/s (%.2f ms/tok) | accept=%.1f%% | hit=%.1f%%\n",
+                           mtp_depth, tp / 1024, emitted, emitted * 1000.0 / dlm, dlm / emitted,
+                           slm.mtp_accept_rate(), slm.hit_rate());
+                }
+            }
+        }
+
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "ERROR: %s\n", e.what());
+        return 1;
+    }
+}

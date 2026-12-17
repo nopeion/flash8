@@ -1,0 +1,21 @@
+# Build artifacts
+build/
+.vs/
+.vscode/
+*.obj
+*.exe
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.tmp
+
+# Local models & benchmark logs
+models/
+bench_results/
+*.gguf
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
