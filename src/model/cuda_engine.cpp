@@ -495,6 +495,11 @@ struct Qwen4CudaEngine::Impl {
     std::vector<float*> d_idx_tail_snap[3];
     int32_t ple_prev_snap[3][4] = {};
 
+    // Full-VRAM zero-sync CUDA Graph mode (enabled automatically on >=20 GB GPUs when
+    // all 256/256 experts are preloaded with slot == eid; F8_NO_FULL_VRAM_GRAPH disables).
+    bool all_vram_trunk = false;
+    bool all_vram_mtp = false;
+
     // Per-layer CUDA Graphs (100% of all 40 trunk layers + MTP + rollback graphed -> zero WDDM bubbles!)
     std::vector<cudaGraphExec_t> g1_gdn_pre;            // [40] (all linear layers, incl. Layer 1 PLE+GDN)
     std::vector<cudaGraphExec_t> g1_gdn_chained;        // [40] [H2D(d_cpu_y) + hc_combine_add(il-1) + gdn_pre(il)]
@@ -504,6 +509,10 @@ struct Qwen4CudaEngine::Impl {
     std::vector<cudaGraphExec_t> g1_qsa_sparse_chained; // [n_sparse] chained 2K-256K full multi-stream sparse graph (B=1)
     std::vector<cudaGraphExec_t> g1_qsa_ffn_pre;        // [40] fallback for non-indexer tests
     std::vector<cudaGraphExec_t> g1_shexp;              // [40]
+    std::vector<cudaGraphExec_t> g1_lin_allvram;        // [40] full-VRAM zero-sync linear layer (B=1)
+    std::vector<cudaGraphExec_t> g1_qsa_direct_allvram; // [n_sparse] full-VRAM 0K-2K sparse layer (B=1)
+    std::vector<cudaGraphExec_t> g1_qsa_sparse_allvram; // [n_sparse] full-VRAM 2K-256K sparse layer (B=1)
+    std::vector<cudaGraphExec_t> g1_qsa_ffn_allvram;    // [40] full-VRAM sparse post-attn FFN (B=1)
     cudaGraphExec_t g1_head = nullptr;
     cudaGraphExec_t g1_head_chained = nullptr;
     std::vector<cudaGraphExec_t> g_spec_gdn_pre[3];     // index bi = B - 2 for B in {2, 3, 4} (incl. Layer 1 PLE+GDN)
@@ -517,6 +526,10 @@ struct Qwen4CudaEngine::Impl {
     std::vector<cudaGraphExec_t> g_spec_qsa_qkv[3];
     std::vector<cudaGraphExec_t> g_spec_qsa_ffn_pre[3];
     std::vector<cudaGraphExec_t> g_spec_shexp[3];
+    std::vector<cudaGraphExec_t> g_spec_lin_allvram[3];        // [40] full-VRAM zero-sync linear layer (B=2..4)
+    std::vector<cudaGraphExec_t> g_spec_qsa_direct_allvram[3]; // [n_sparse] full-VRAM 0K-2K sparse layer (B=2..4)
+    std::vector<cudaGraphExec_t> g_spec_qsa_sparse_allvram[3]; // [n_sparse] full-VRAM 2K-256K sparse layer (B=2..4)
+    std::vector<cudaGraphExec_t> g_spec_qsa_ffn_allvram[3];    // [40] full-VRAM sparse post-attn FFN (B=2..4)
     cudaGraphExec_t g_spec_head[3] = {nullptr, nullptr, nullptr};
     cudaGraphExec_t g_spec_head_chained[3] = {nullptr, nullptr, nullptr};
     cudaGraphExec_t g_spec_head_topk[3] = {nullptr, nullptr, nullptr};
@@ -530,6 +543,7 @@ struct Qwen4CudaEngine::Impl {
     cudaGraphExec_t g_mtp_shexp = nullptr;
     cudaGraphExec_t g_mtp_head = nullptr;
     cudaGraphExec_t g_mtp_tail[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    cudaGraphExec_t g_mtp_allvram[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     std::vector<cudaGraphExec_t> all_graphs;
 
     template <typename Fn>
@@ -774,6 +788,50 @@ struct Qwen4CudaEngine::Impl {
             cu::launch_shared_gate_add(db.ffn_gate_inp_shexp, d_cur, d_sh_out, d_sub_out, hidden, stream);
         } else {
             cu::launch_shared_gate_add_batch(db.ffn_gate_inp_shexp, d_cur, d_sh_out, d_sub_out, hidden, B, stream);
+        }
+    }
+
+    // Zero-sync Full-VRAM FFN block (requires slot == eid for all 256 experts on layer `il`).
+    void emit_allvram_ffn_ops(uint32_t il, uint32_t B, bool save_last_h) {
+        const auto& cfg = m.cfg;
+        const auto& b = m.blocks[il];
+        const auto& db = d_blocks[il];
+        const auto& mc = moe_cache[il];
+        const uint32_t hidden = cfg.hidden;
+        const uint32_t hc_cnt = cfg.hc.count;
+        const uint32_t hc_dim = cfg.hc_dim();
+        const void* d_x_preq = (B <= kMaxLogitsBatch && hidden <= 8192u && (hidden & 31u) == 0u)
+            ? d_cur_q8_1 : nullptr;
+        run_hc_mix_batch(db.hc_ffn, d_res_hc, d_cur, d_inject, B);
+        if (B == 1u) {
+            gemv_dt(db.ffn_gate_inp, d_cur, d_router_logits, cfg.moe.n_experts, hidden);
+            cu::launch_moe_route(d_router_logits, d_top_idx, d_top_w,
+                                 cfg.moe.n_experts, cfg.moe.n_active,
+                                 cfg.moe.norm_topk, stream);
+        } else {
+            gemm_dt(db.ffn_gate_inp, d_cur, d_router_logits, cfg.moe.n_experts, hidden, B);
+            cu::launch_moe_route_batch(d_router_logits, d_top_idx, d_top_w,
+                                       cfg.moe.n_experts, cfg.moe.n_active,
+                                       cfg.moe.norm_topk, B, stream);
+        }
+        emit_shexp_ops(db, B);
+        cu::launch_moe_gpu_hits_grouped_dp(
+            mc.d_pool, d_top_idx, d_top_w,
+            B, cfg.moe.n_active, db.exp_total_bytes,
+            b.ffn_gate_exps.type, db.exp_gate_bytes,
+            b.ffn_up_exps.type, db.exp_up_bytes,
+            b.ffn_down_exps.type,
+            d_cur, d_moe_act, d_sub_out,
+            hidden, cfg.moe.expert_ff, stream, d_x_preq);
+        if (B == 1u) {
+            cu::launch_hc_combine(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, stream);
+        } else {
+            cu::launch_hc_combine_batch(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, B, stream);
+        }
+        if (save_last_h) {
+            CUDA_OK(cudaMemcpyAsync(d_last_h_trunk, d_res_hc,
+                                    size_t(B) * hc_dim * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream));
         }
     }
 
@@ -1239,11 +1297,15 @@ struct Qwen4CudaEngine::Impl {
         g1_gdn_chained.assign(cfg.n_layers, nullptr);
         g1_qsa_ffn_pre.assign(cfg.n_layers, nullptr);
         g1_shexp.assign(cfg.n_layers, nullptr);
+        g1_lin_allvram.assign(cfg.n_layers, nullptr);
+        g1_qsa_ffn_allvram.assign(cfg.n_layers, nullptr);
         for (int bi = 0; bi < 3; bi++) {
             g_spec_gdn_pre[bi].assign(cfg.n_layers, nullptr);
             g_spec_gdn_chained[bi].assign(cfg.n_layers, nullptr);
             g_spec_qsa_ffn_pre[bi].assign(cfg.n_layers, nullptr);
             g_spec_shexp[bi].assign(cfg.n_layers, nullptr);
+            g_spec_lin_allvram[bi].assign(cfg.n_layers, nullptr);
+            g_spec_qsa_ffn_allvram[bi].assign(cfg.n_layers, nullptr);
         }
         lin_to_block.clear();
         uint32_t n_lin = 0;
@@ -1331,11 +1393,15 @@ struct Qwen4CudaEngine::Impl {
         g1_qsa_direct_chained.assign(n_sparse, nullptr);
         g1_qsa_sparse.assign(n_sparse, nullptr);
         g1_qsa_sparse_chained.assign(n_sparse, nullptr);
+        g1_qsa_direct_allvram.assign(n_sparse, nullptr);
+        g1_qsa_sparse_allvram.assign(n_sparse, nullptr);
         for (int bi = 0; bi < 3; bi++) {
             g_spec_qsa_direct[bi].assign(n_sparse, nullptr);
             g_spec_qsa_direct_chained[bi].assign(n_sparse, nullptr);
             g_spec_qsa_sparse[bi].assign(n_sparse, nullptr);
             g_spec_qsa_sparse_chained[bi].assign(n_sparse, nullptr);
+            g_spec_qsa_direct_allvram[bi].assign(n_sparse, nullptr);
+            g_spec_qsa_sparse_allvram[bi].assign(n_sparse, nullptr);
             g_spec_qsa_hc[bi].assign(n_sparse, nullptr);
             g_spec_qsa_hc_chained[bi].assign(n_sparse, nullptr);
             g_spec_qsa_qkv[bi].assign(n_sparse, nullptr);
@@ -1498,8 +1564,8 @@ struct Qwen4CudaEngine::Impl {
         // Grouped WMMA GPU MoE metadata buffers (VRAM hits, B >= 16)
         d_wmma_slot_off = static_cast<size_t*>(d_alloc(256u * sizeof(size_t)));
         h_wmma_slot_off = static_cast<size_t*>(h_alloc_pinned(256u * sizeof(size_t)));
-        d_wmma_tiles = static_cast<cu::MoeWmmaTile*>(d_alloc(512u * sizeof(cu::MoeWmmaTile)));
-        h_wmma_tiles = static_cast<cu::MoeWmmaTile*>(h_alloc_pinned(512u * sizeof(cu::MoeWmmaTile)));
+        d_wmma_tiles = static_cast<cu::MoeWmmaTile*>(d_alloc(1024u * sizeof(cu::MoeWmmaTile)));
+        h_wmma_tiles = static_cast<cu::MoeWmmaTile*>(h_alloc_pinned(1024u * sizeof(cu::MoeWmmaTile)));
         d_wmma_toks = static_cast<uint32_t*>(d_alloc(MB * 8u * sizeof(uint32_t)));
         h_wmma_toks = static_cast<uint32_t*>(h_alloc_pinned(MB * 8u * sizeof(uint32_t)));
         d_wmma_w = static_cast<float*>(d_alloc(MB * 8u * sizeof(float)));
@@ -1746,6 +1812,29 @@ struct Qwen4CudaEngine::Impl {
             fflush(stdout);
         }
 
+        const bool no_fv_graph = (std::getenv("F8_NO_FULL_VRAM_GRAPH") != nullptr);
+        if (!no_fv_graph && cfg.moe.n_active <= 8u) {
+            all_vram_trunk = (cfg.n_layers > 0u);
+            for (uint32_t il = 0; il < cfg.n_layers; il++) {
+                const auto& mc = moe_cache[il];
+                if (mc.n_slots < cfg.moe.n_experts ||
+                    mc.next_free_slot < cfg.moe.n_experts ||
+                    mc.d_pool == nullptr) {
+                    all_vram_trunk = false;
+                    break;
+                }
+            }
+            all_vram_mtp = mtp_ready &&
+                           (mtp_moe_cache.n_slots >= cfg.moe.n_experts) &&
+                           (mtp_moe_cache.next_free_slot >= cfg.moe.n_experts) &&
+                           (mtp_moe_cache.d_pool != nullptr);
+        }
+        if (all_vram_trunk || all_vram_mtp) {
+            printf("[flash8] Full-VRAM zero-sync CUDA Graph mode: trunk=%s mtp=%s\n",
+                   all_vram_trunk ? "ON" : "OFF", all_vram_mtp ? "ON" : "OFF");
+            fflush(stdout);
+        }
+
         CUDA_OK(cudaMemGetInfo(&free_b, &total_b));
         st.vram_free_bytes = free_b;
         st.vram_used_bytes = total_b - free_b;
@@ -1917,11 +2006,221 @@ struct Qwen4CudaEngine::Impl {
         uint32_t sp_i = 0;
         uint32_t promotions_this_tok = 0;
         bool prev_had_cpu = false;
+        bool saved_last_h = false;
 
         // 2. Trunk blocks 0..39 (ALL 40 layers execute as 1 single CUDA Graph launch/layer!)
         for (uint32_t il = 0; il < cfg.n_layers; il++) {
             const auto& b = m.blocks[il];
             const auto& db = d_blocks[il];
+
+            // Full-VRAM zero-sync path (B=1): 0 D2H copies, 0 router_ev syncs across all 40 layers!
+            if (all_vram_trunk) {
+                const bool save_lh = (il + 1u == cfg.n_layers) && mtp_ready;
+                if (db.is_linear) {
+                    const uint32_t cur_lin = lin_i;
+                    const bool do_ple = (db.has_ple && ple_pending);
+                    launch_or_capture(g1_lin_allvram[il], [&] {
+                        if (do_ple) {
+                            CUDA_OK(cudaMemcpyAsync(d_ple_emb, h_ple_emb, hidden * sizeof(float),
+                                                    cudaMemcpyHostToDevice, stream));
+                            const bool ple_soa = db.ple_key.soa_qs || db.ple_value.soa_qs;
+                            if (ple_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                                cu::launch_quantize_q8_1(d_ple_emb, d_cur_q8_1, hidden, 1u, stream);
+                            }
+                            gemm_dt_preq(db.ple_key, d_cur_q8_1, d_ple_emb, d_ple_key, hc_dim, hidden, 1u);
+                            gemm_dt_preq(db.ple_value, d_cur_q8_1, d_ple_emb, d_ple_val, hidden, hidden, 1u);
+                            cu::launch_ple_mix(d_ple_key, d_ple_val, db.ple_norm_key,
+                                               db.ple_norm_query, db.ple_norm_conv, db.ple_conv1d,
+                                               d_ple_conv, d_res_hc, hc_cnt, hidden,
+                                               cfg.ple.conv_kernel, cfg.ple.ngram_size,
+                                               cfg.rms_eps, stream);
+                        }
+                        run_hc_mix(db.hc_attn, d_res_hc, d_cur, d_inject);
+                        const bool gdn_soa = db.attn_qkv_gate.soa_qs || db.ssm_beta_alpha.soa_qs;
+                        if (gdn_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                            cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, 1u, stream);
+                        }
+                        gemm_dt_preq(db.attn_qkv_gate, d_cur_q8_1, d_cur, d_gdn_proj, conv_dim + value_dim, hidden, 1u);
+                        cu::launch_gdn_conv_silu(d_gdn_proj, db.ssm_conv1d, d_gdn_conv[cur_lin],
+                                                 d_gdn_qkv, conv_dim, cfg.linear.conv_kernel, stream);
+                        gemm_dt_preq(db.ssm_beta_alpha, d_cur_q8_1, d_cur, d_gdn_ba, 2 * H_v, hidden, 1u);
+                        cu::launch_gdn_recurrent_gated(
+                            d_gdn_qkv, d_gdn_proj + conv_dim, d_gdn_ba, db.ssm_dt_bias,
+                            db.ssm_a, db.ssm_norm, d_gdn_S[cur_lin], d_gdn_att,
+                            H_k, H_v, K_lin, cfg.rms_eps, stream);
+                        gemv_dt(db.ssm_out, d_gdn_att, d_sub_out, hidden, value_dim);
+                        cu::launch_hc_combine(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, stream);
+                        emit_allvram_ffn_ops(il, 1u, save_lh);
+                    });
+                    if (do_ple) ple_pending = false;
+                    lin_i++;
+                } else {
+                    const uint32_t cur_sp = sp_i;
+                    const uint32_t n_tok = pos + 1;
+                    const uint32_t n_pools = n_tok / pool_sz;
+                    const bool need_sparse_select = (n_pools > max_k_pools) && (db.idx_q_proj.ptr != nullptr);
+                    const bool can_graph_direct = (n_tok <= gpu_kv_cap && !need_sparse_select &&
+                                                   db.idx_k_proj.ptr && D_sp == 256u && H_q == H_kv * 8u);
+                    const bool can_graph_sparse = (!can_graph_direct && need_sparse_select &&
+                                                   db.idx_k_proj.ptr && D_sp == 256u && H_q == H_kv * 8u);
+                    if (can_graph_direct) {
+                        launch_or_capture(g1_qsa_direct_allvram[cur_sp], [&] {
+                            run_hc_mix(db.hc_attn, d_res_hc, d_cur, d_inject);
+                            const bool qsa_soa = db.idx_k_proj.soa_qs || db.attn_q.soa_qs ||
+                                                 db.attn_k.soa_qs || db.attn_v.soa_qs;
+                            if (qsa_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                                cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, 1u, stream);
+                            }
+                            gemm_dt_preq(db.idx_k_proj, d_cur_q8_1, d_cur, d_idx_k_raw, idx_dim, hidden, 1u);
+                            cu::launch_qsa_idx_tail_update_batch(
+                                d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
+                                d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
+                                nullptr, nullptr, nullptr, 0u, 1u, idx_dim, pool_sz,
+                                cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, 1u);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, 1u);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, 1u);
+                            cu::launch_qsa_qk_norm_rope_batch(
+                                d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                                H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                                0, 1u, cfg.rms_eps, stream, d_step_pos);
+                            cu::launch_quantize_q8_0_kv_direct_dp(
+                                d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_step_pos, kv_dim, uint32_t(kv_row_bytes), 1u, stream);
+                            cu::launch_qsa_attn_q8_causal_batch(
+                                d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_sp_att, 0u, 1u, H_q, H_kv, D_sp, stream, d_step_pos);
+                            gemv_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp);
+                            cu::launch_hc_combine(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, stream);
+                            emit_allvram_ffn_ops(il, 1u, save_lh);
+                        });
+                    } else if (can_graph_sparse) {
+                        if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
+                        ensure_kv_pages_mapped(cur_sp, pos);
+                        launch_or_capture(g1_qsa_sparse_allvram[cur_sp], [&] {
+                            run_hc_mix(db.hc_attn, d_res_hc, d_cur, d_inject);
+                            const bool qsa_soa = db.idx_k_proj.soa_qs || db.idx_q_proj.soa_qs ||
+                                                 db.attn_q.soa_qs || db.attn_k.soa_qs || db.attn_v.soa_qs;
+                            if (qsa_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                                cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, 1u, stream);
+                            }
+                            gemm_dt_preq(db.idx_k_proj, d_cur_q8_1, d_cur, d_idx_k_raw, idx_dim, hidden, 1u);
+                            gemm_dt_preq(db.idx_q_proj, d_cur_q8_1, d_cur, d_idx_q, idx_h * idx_dim, hidden, 1u);
+                            cu::launch_qsa_idx_tail_update_batch(
+                                d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
+                                d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
+                                nullptr, nullptr, nullptr, 0u, 1u, idx_dim, pool_sz,
+                                cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
+                            cu::launch_qsa_indexer_score_and_topk_union_gpu(
+                                d_idx_q, db.idx_q_norm, d_idx_pool_q8[cur_sp], d_idx_scores,
+                                max_pools, 0u, 0u, pool_sz, 1u,
+                                idx_h, idx_dim, cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps,
+                                max_k_pools, max_kp_stride, kMaxTopkTies, max_sel_cap,
+                                d_topk_counts, d_topk_gt, d_topk_tie_idx, d_topk_tie_val,
+                                d_pool_to_u, d_union_pools, d_qsa_map, d_qsa_nsel,
+                                d_u_info, stream, d_step_pos);
+                            CUDA_OK(cudaEventRecord(qsa_ev, stream));
+
+                            CUDA_OK(cudaStreamWaitEvent(copy_stream, qsa_ev, 0));
+                            cu::launch_qsa_cache_plan_and_gather_hist(
+                                d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                                d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
+                                d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_kv_cache_tags[cur_sp], kv_cache_n_pools,
+                                max_k_pools, 0u, pool_sz, uint32_t(kv_row_bytes), copy_stream, d_step_pos);
+                            CUDA_OK(cudaEventRecord(qsa_copy_ev, copy_stream));
+
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, 1u);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, 1u);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, 1u);
+                            cu::launch_qsa_qk_norm_rope_batch(
+                                d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                                H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                                0, 1u, cfg.rms_eps, stream, d_step_pos);
+                            cu::launch_quantize_q8_0_to_paged(
+                                d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                                0u, kv_dim, uint32_t(kv_row_bytes), 1u, stream, d_step_pos);
+
+                            CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
+                            cu::launch_qsa_gather_mapped_tail(
+                                d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                                d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
+                                0u, pool_sz, uint32_t(kv_row_bytes), stream, d_step_pos);
+                            cu::launch_qsa_attn_q8_indexed(
+                                d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
+                                d_qsa_map, max_sel_cap, d_qsa_nsel,
+                                d_sp_att, 1u, H_q, H_kv, D_sp, stream);
+                            gemv_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp);
+                            cu::launch_hc_combine(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, stream);
+                            emit_allvram_ffn_ops(il, 1u, save_lh);
+                        });
+                    } else {
+                        run_hc_mix(db.hc_attn, d_res_hc, d_cur, d_inject);
+                        const bool qsa_soa = db.attn_q.soa_qs || db.attn_k.soa_qs || db.attn_v.soa_qs;
+                        if (qsa_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                            cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, 1u, stream);
+                        }
+                        if (n_tok <= gpu_kv_cap && !need_sparse_select) {
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, 1u);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, 1u);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, 1u);
+                            cu::launch_qsa_qk_norm_rope(
+                                d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                                H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                                int32_t(pos), cfg.rms_eps, stream);
+                            uint8_t* dk_dst = d_k_direct_q8[cur_sp] + size_t(pos) * kv_row_bytes;
+                            uint8_t* dv_dst = d_v_direct_q8[cur_sp] + size_t(pos) * kv_row_bytes;
+                            cu::launch_quantize_q8_0(d_sp_k, dk_dst, kv_dim, stream);
+                            cu::launch_quantize_q8_0(d_sp_v, dv_dst, kv_dim, stream);
+                            cu::launch_qsa_attn_q8(d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp],
+                                                   d_v_direct_q8[cur_sp], d_sp_att, n_tok,
+                                                   H_q, H_kv, D_sp, stream);
+                        } else {
+                            if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
+                            ensure_kv_pages_mapped(cur_sp, pos);
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, 1u);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, 1u);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, 1u);
+                            cu::launch_qsa_qk_norm_rope(
+                                d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                                H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                                int32_t(pos), cfg.rms_eps, stream);
+                            cu::launch_quantize_q8_0_to_paged(
+                                d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                                pos, kv_dim, uint32_t(kv_row_bytes), 1, stream);
+                            CUDA_OK(cudaStreamSynchronize(stream));
+                            const uint32_t n_sel = std::min(n_tok, max_sel_cap);
+                            for (uint32_t j = 0; j < n_sel; j++) {
+                                const size_t dst_off = size_t(j) * kv_row_bytes;
+                                std::memcpy(h_k_sel_q8 + dst_off, kv_k_cptr(cur_sp, j), kv_row_bytes);
+                                std::memcpy(h_v_sel_q8 + dst_off, kv_v_cptr(cur_sp, j), kv_row_bytes);
+                            }
+                            CUDA_OK(cudaMemcpyAsync(d_k_sel_q8, h_k_sel_q8, size_t(n_sel) * kv_row_bytes,
+                                                    cudaMemcpyHostToDevice, stream));
+                            CUDA_OK(cudaMemcpyAsync(d_v_sel_q8, h_v_sel_q8, size_t(n_sel) * kv_row_bytes,
+                                                    cudaMemcpyHostToDevice, stream));
+                            cu::launch_qsa_attn_q8(d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
+                                                   d_sp_att, n_sel, H_q, H_kv, D_sp, stream);
+                        }
+                        launch_or_capture(g1_qsa_ffn_allvram[il], [&] {
+                            gemv_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp);
+                            cu::launch_hc_combine(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, stream);
+                            emit_allvram_ffn_ops(il, 1u, save_lh);
+                        });
+                    }
+                    sp_i++;
+                }
+                if (il == 0u && defer_ple) {
+                    (void)cudaStreamQuery(stream);
+                    Timer t_engram;
+                    gather_ple_single(token_id);
+                    ple_pending = true;
+                    if (profile_enabled) prof_engram_ms += t_engram.ms();
+                }
+                st.moe_hits += cfg.moe.n_active;
+                if (save_lh) saved_last_h = true;
+                continue;
+            }
 
             if (db.is_linear) {
                 // Capture & replay [chained H2D+combine_add?] + [PLE?] + GDN + FFN router + 3x D2H as ONE Graph!
@@ -2344,7 +2643,7 @@ struct Qwen4CudaEngine::Impl {
             }
         }
 
-        if (mtp_ready && !prev_had_cpu) {
+        if (mtp_ready && !prev_had_cpu && !saved_last_h) {
             CUDA_OK(cudaMemcpyAsync(d_last_h_trunk, d_res_hc, size_t(hc_dim) * sizeof(float),
                                     cudaMemcpyDeviceToDevice, stream));
         }
@@ -2355,6 +2654,10 @@ struct Qwen4CudaEngine::Impl {
         maybe_decay_freq(1);
 
         if (!compute_logits) {
+            if (all_vram_trunk) {
+                CUDA_OK(cudaStreamSynchronize(stream));
+                emb_copy_pending = false;
+            }
             flush_pending_promotes();
             return -1;
         }
@@ -2475,6 +2778,7 @@ struct Qwen4CudaEngine::Impl {
             cpu_tasks.reserve(size_t(B) * cfg.moe.n_active);
         }
         bool prev_had_cpu = false;
+        bool saved_last_h = false;
         const bool use_gspec = (save_spec_snaps && B >= 2 && B <= 4);
         const uint32_t gbi = use_gspec ? (B - 2) : 0;
 
@@ -2482,6 +2786,313 @@ struct Qwen4CudaEngine::Impl {
         for (uint32_t il = 0; il < cfg.n_layers; il++) {
             const auto& b = m.blocks[il];
             const auto& db = d_blocks[il];
+
+            // Full-VRAM zero-sync path (B=2..4 MTP verify): 0 D2H copies, 0 router_ev syncs!
+            if (all_vram_trunk && use_gspec) {
+                const bool save_lh = (il + 1u == cfg.n_layers) && mtp_ready && compute_all_logits;
+                if (db.is_linear) {
+                    const uint32_t cur_lin = lin_i;
+                    const bool do_ple = (db.has_ple && ple_pending);
+                    launch_or_capture(g_spec_lin_allvram[gbi][il], [&] {
+                        if (do_ple) {
+                            CUDA_OK(cudaMemcpyAsync(d_ple_emb, h_ple_emb, size_t(B) * hidden * sizeof(float),
+                                                    cudaMemcpyHostToDevice, stream));
+                            const bool ple_soa = db.ple_key.soa_qs || db.ple_value.soa_qs;
+                            if (ple_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                                cu::launch_quantize_q8_1(d_ple_emb, d_cur_q8_1, hidden, B, stream);
+                            }
+                            gemm_dt_preq(db.ple_key, d_cur_q8_1, d_ple_emb, d_ple_key, hc_dim, hidden, B);
+                            gemm_dt_preq(db.ple_value, d_cur_q8_1, d_ple_emb, d_ple_val, hidden, hidden, B);
+                            for (uint32_t t = 0; t < B; t++) {
+                                cu::launch_ple_mix(d_ple_key + size_t(t) * hc_dim,
+                                                   d_ple_val + size_t(t) * hidden,
+                                                   db.ple_norm_key, db.ple_norm_query, db.ple_norm_conv, db.ple_conv1d,
+                                                   d_ple_conv, d_res_hc + size_t(t) * hc_dim,
+                                                   hc_cnt, hidden, cfg.ple.conv_kernel, cfg.ple.ngram_size,
+                                                   cfg.rms_eps, stream);
+                                if (t + 1 < B && t < 3) {
+                                    CUDA_OK(cudaMemcpyAsync(d_ple_conv_snap[t], d_ple_conv,
+                                                            ple_conv_floats * sizeof(float),
+                                                            cudaMemcpyDeviceToDevice, stream));
+                                }
+                            }
+                        }
+                        run_hc_mix_batch(db.hc_attn, d_res_hc, d_cur, d_inject, B);
+                        const bool gdn_soa = db.attn_qkv_gate.soa_qs || db.ssm_beta_alpha.soa_qs;
+                        if (gdn_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                            cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, B, stream);
+                        }
+                        gemm_dt_preq(db.attn_qkv_gate, d_cur_q8_1, d_cur, d_gdn_proj, conv_dim + value_dim, hidden, B);
+                        cu::launch_gdn_conv_silu_batch(
+                            d_gdn_proj, db.ssm_conv1d, d_gdn_conv[cur_lin],
+                            d_gdn_qkv, conv_dim, conv_dim + value_dim,
+                            cfg.linear.conv_kernel, B, stream,
+                            d_gdn_conv_snap[0][cur_lin],
+                            (B >= 3) ? d_gdn_conv_snap[1][cur_lin] : nullptr,
+                            (B >= 4) ? d_gdn_conv_snap[2][cur_lin] : nullptr);
+                        gemm_dt_preq(db.ssm_beta_alpha, d_cur_q8_1, d_cur, d_gdn_ba, 2 * H_v, hidden, B);
+                        if (B >= 3) {
+                            CUDA_OK(cudaMemcpyAsync(d_gdn_qkv_save[cur_lin], d_gdn_qkv + conv_dim,
+                                                    size_t(B - 2) * conv_dim * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice, stream));
+                            CUDA_OK(cudaMemcpyAsync(d_gdn_ba_save[cur_lin], d_gdn_ba + 2 * H_v,
+                                                    size_t(B - 2) * 2 * H_v * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice, stream));
+                        }
+                        cu::launch_gdn_recurrent_gated_batch(
+                            d_gdn_qkv, d_gdn_proj, conv_dim + value_dim, conv_dim,
+                            d_gdn_ba, db.ssm_dt_bias, db.ssm_a, db.ssm_norm,
+                            d_gdn_S[cur_lin], d_gdn_att, H_k, H_v, K_lin, B, cfg.rms_eps, stream,
+                            d_gdn_S_snap0[cur_lin], nullptr);
+                        gemm_dt(db.ssm_out, d_gdn_att, d_sub_out, hidden, value_dim, B);
+                        cu::launch_hc_combine_batch(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, B, stream);
+                        emit_allvram_ffn_ops(il, B, save_lh);
+                    });
+                    if (do_ple) ple_pending = false;
+                    lin_i++;
+                } else if (db.idx_k_proj.ptr && db.idx_q_proj.ptr && D_sp == 256u && H_q == H_kv * 8u) {
+                    const uint32_t cur_sp = sp_i;
+                    const uint32_t end_tok = start_pos + B;
+                    const bool fits_direct = (end_tok <= gpu_kv_cap) && ((end_tok / pool_sz) <= max_k_pools);
+                    if (fits_direct) {
+                        launch_or_capture(g_spec_qsa_direct_allvram[gbi][cur_sp], [&] {
+                            run_hc_mix_batch(db.hc_attn, d_res_hc, d_cur, d_inject, B);
+                            const bool qsa_soa = db.idx_k_proj.soa_qs || db.attn_q.soa_qs ||
+                                                 db.attn_k.soa_qs || db.attn_v.soa_qs;
+                            if (qsa_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                                cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, B, stream);
+                            }
+                            gemm_dt_preq(db.idx_k_proj, d_cur_q8_1, d_cur, d_idx_k_raw, idx_dim, hidden, B);
+                            cu::launch_qsa_idx_tail_update_batch(
+                                d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
+                                d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
+                                d_idx_tail_snap[0][cur_sp],
+                                (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
+                                (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                                0u, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
+                                cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, B);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, B);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, B);
+                            cu::launch_qsa_qk_norm_rope_batch(
+                                d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                                H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                                0, B, cfg.rms_eps, stream, d_step_pos);
+                            cu::launch_quantize_q8_0_kv_direct_dp(
+                                d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_step_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
+                            cu::launch_qsa_attn_q8_causal_batch(
+                                d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_sp_att, 0u, B, H_q, H_kv, D_sp, stream, d_step_pos);
+                            gemm_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp, B);
+                            cu::launch_hc_combine_batch(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, B, stream);
+                            emit_allvram_ffn_ops(il, B, save_lh);
+                        });
+                    } else {
+                        if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
+                        ensure_kv_pages_mapped(cur_sp, start_pos + B - 1);
+                        launch_or_capture(g_spec_qsa_sparse_allvram[gbi][cur_sp], [&] {
+                            run_hc_mix_batch(db.hc_attn, d_res_hc, d_cur, d_inject, B);
+                            const bool qsa_soa = db.idx_k_proj.soa_qs || db.idx_q_proj.soa_qs ||
+                                                 db.attn_q.soa_qs || db.attn_k.soa_qs || db.attn_v.soa_qs;
+                            if (qsa_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                                cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, B, stream);
+                            }
+                            gemm_dt_preq(db.idx_k_proj, d_cur_q8_1, d_cur, d_idx_k_raw, idx_dim, hidden, B);
+                            gemm_dt_preq(db.idx_q_proj, d_cur_q8_1, d_cur, d_idx_q, idx_h * idx_dim, hidden, B);
+                            cu::launch_qsa_idx_tail_update_batch(
+                                d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
+                                d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
+                                d_idx_tail_snap[0][cur_sp],
+                                (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
+                                (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                                0u, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
+                                cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
+                            cu::launch_qsa_indexer_score_and_topk_union_gpu(
+                                d_idx_q, db.idx_q_norm, d_idx_pool_q8[cur_sp], d_idx_scores,
+                                max_pools, 0u, 0u, pool_sz, B,
+                                idx_h, idx_dim, cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps,
+                                max_k_pools, max_kp_stride, kMaxTopkTies, max_sel_cap,
+                                d_topk_counts, d_topk_gt, d_topk_tie_idx, d_topk_tie_val,
+                                d_pool_to_u, d_union_pools, d_qsa_map, d_qsa_nsel,
+                                d_u_info, stream, d_step_pos);
+                            CUDA_OK(cudaEventRecord(qsa_ev, stream));
+
+                            CUDA_OK(cudaStreamWaitEvent(copy_stream, qsa_ev, 0));
+                            cu::launch_qsa_cache_plan_and_gather_hist(
+                                d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                                d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
+                                d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_kv_cache_tags[cur_sp], kv_cache_n_pools,
+                                B * max_k_pools, 0u, pool_sz, uint32_t(kv_row_bytes), copy_stream, d_step_pos);
+                            CUDA_OK(cudaEventRecord(qsa_copy_ev, copy_stream));
+
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, B);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, B);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, B);
+                            cu::launch_qsa_qk_norm_rope_batch(
+                                d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                                H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                                0, B, cfg.rms_eps, stream, d_step_pos);
+                            cu::launch_quantize_q8_0_to_paged(
+                                d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                                0u, kv_dim, uint32_t(kv_row_bytes), B, stream, d_step_pos);
+
+                            CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
+                            cu::launch_qsa_gather_mapped_tail(
+                                d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                                d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
+                                0u, pool_sz, uint32_t(kv_row_bytes), stream, d_step_pos);
+                            cu::launch_qsa_attn_q8_indexed(
+                                d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
+                                d_qsa_map, max_sel_cap, d_qsa_nsel,
+                                d_sp_att, B, H_q, H_kv, D_sp, stream);
+                            gemm_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp, B);
+                            cu::launch_hc_combine_batch(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, B, stream);
+                            emit_allvram_ffn_ops(il, B, save_lh);
+                        });
+                    }
+                    sp_i++;
+                } else {
+                    const uint32_t cur_sp = sp_i;
+                    const bool preq_qsa = (db.idx_k_proj.soa_qs || db.idx_q_proj.soa_qs ||
+                                           db.attn_q.soa_qs || db.attn_k.soa_qs || db.attn_v.soa_qs) &&
+                                          (hidden <= 8192u) && ((hidden & 31u) == 0u);
+                    launch_or_capture(g_spec_qsa_hc[gbi][cur_sp], [&] {
+                        run_hc_mix_batch(db.hc_attn, d_res_hc, d_cur, d_inject, B);
+                        if (preq_qsa) cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, B, stream);
+                        if (db.idx_k_proj.ptr) gemm_dt_preq(db.idx_k_proj, d_cur_q8_1, d_cur, d_idx_k_raw, idx_dim, hidden, B);
+                        if (db.idx_q_proj.ptr) gemm_dt_preq(db.idx_q_proj, d_cur_q8_1, d_cur, d_idx_q, idx_h * idx_dim, hidden, B);
+                    });
+                    if (db.idx_k_proj.ptr) {
+                        cu::launch_qsa_idx_tail_update_batch(
+                            d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
+                            d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
+                            d_idx_tail_snap[0][cur_sp],
+                            (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
+                            (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                            start_pos, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
+                            cfg.sparse.rope_theta, cfg.rms_eps, stream);
+                    }
+                    const uint32_t end_tok = start_pos + B;
+                    const bool fits_direct = (end_tok <= gpu_kv_cap) &&
+                                             ((end_tok / pool_sz) <= max_k_pools || !db.idx_q_proj.ptr);
+                    if (fits_direct) {
+                        launch_or_capture(g_spec_qsa_qkv[gbi][cur_sp], [&] {
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, B);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, B);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, B);
+                        });
+                        cu::launch_qsa_qk_norm_rope_batch(
+                            d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                            H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                            int32_t(start_pos), B, cfg.rms_eps, stream);
+                        cu::launch_quantize_q8_0(
+                            d_sp_k, d_k_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
+                            B * kv_dim, stream);
+                        cu::launch_quantize_q8_0(
+                            d_sp_v, d_v_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
+                            B * kv_dim, stream);
+                        cu::launch_qsa_attn_q8_causal_batch(
+                            d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                            d_sp_att, start_pos, B, H_q, H_kv, D_sp, stream);
+                    } else if (db.idx_q_proj.ptr) {
+                        if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
+                        ensure_kv_pages_mapped(cur_sp, start_pos + B - 1);
+                        const uint32_t max_np = (start_pos + B) / pool_sz;
+                        const uint32_t hist_pool_lim = start_pos / pool_sz;
+                        const uint32_t max_u = std::min<uint32_t>(max_np, B * max_k_pools);
+                        cu::launch_qsa_indexer_score_and_topk_union_gpu(
+                            d_idx_q, db.idx_q_norm, d_idx_pool_q8[cur_sp], d_idx_scores,
+                            max_pools, max_np, start_pos, pool_sz, B,
+                            idx_h, idx_dim, cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps,
+                            max_k_pools, max_kp_stride, kMaxTopkTies, max_sel_cap,
+                            d_topk_counts, d_topk_gt, d_topk_tie_idx, d_topk_tie_val,
+                            d_pool_to_u, d_union_pools, d_qsa_map, d_qsa_nsel,
+                            d_u_info, stream);
+                        CUDA_OK(cudaEventRecord(qsa_ev, stream));
+                        CUDA_OK(cudaStreamWaitEvent(copy_stream, qsa_ev, 0));
+                        cu::launch_qsa_cache_plan_and_gather_hist(
+                            d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                            d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
+                            d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                            d_kv_cache_tags[cur_sp], kv_cache_n_pools,
+                            max_u, hist_pool_lim, pool_sz, uint32_t(kv_row_bytes), copy_stream);
+                        CUDA_OK(cudaEventRecord(qsa_copy_ev, copy_stream));
+                        (void)cudaStreamQuery(copy_stream);
+                        launch_or_capture(g_spec_qsa_qkv[gbi][cur_sp], [&] {
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, B);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, B);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, B);
+                        });
+                        cu::launch_qsa_qk_norm_rope_batch(
+                            d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                            H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                            int32_t(start_pos), B, cfg.rms_eps, stream);
+                        cu::launch_quantize_q8_0_to_paged(
+                            d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                            start_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
+                        CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
+                        cu::launch_qsa_gather_mapped_tail(
+                            d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                            d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
+                            hist_pool_lim, pool_sz, uint32_t(kv_row_bytes), stream);
+                        cu::launch_qsa_attn_q8_indexed(
+                            d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
+                            d_qsa_map, max_sel_cap, d_qsa_nsel,
+                            d_sp_att, B, H_q, H_kv, D_sp, stream);
+                    } else {
+                        if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
+                        ensure_kv_pages_mapped(cur_sp, start_pos + B - 1);
+                        launch_or_capture(g_spec_qsa_qkv[gbi][cur_sp], [&] {
+                            gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, B);
+                            gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, B);
+                            gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, B);
+                        });
+                        cu::launch_qsa_qk_norm_rope_batch(
+                            d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                            H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                            int32_t(start_pos), B, cfg.rms_eps, stream);
+                        cu::launch_quantize_q8_0_to_paged(
+                            d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
+                            start_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
+                        CUDA_OK(cudaStreamSynchronize(stream));
+                        for (uint32_t t = 0; t < B; t++) {
+                            const uint32_t n_sel = std::min(start_pos + t + 1, max_sel_cap);
+                            for (uint32_t j = 0; j < n_sel; j++) {
+                                const size_t doff = size_t(j) * kv_row_bytes;
+                                std::memcpy(h_k_sel_q8 + doff, kv_k_cptr(cur_sp, j), kv_row_bytes);
+                                std::memcpy(h_v_sel_q8 + doff, kv_v_cptr(cur_sp, j), kv_row_bytes);
+                            }
+                            CUDA_OK(cudaMemcpyAsync(d_k_sel_q8, h_k_sel_q8, size_t(n_sel) * kv_row_bytes,
+                                                    cudaMemcpyHostToDevice, stream));
+                            CUDA_OK(cudaMemcpyAsync(d_v_sel_q8, h_v_sel_q8, size_t(n_sel) * kv_row_bytes,
+                                                    cudaMemcpyHostToDevice, stream));
+                            cu::launch_qsa_attn_q8(d_sp_q + size_t(t) * H_q * D_sp,
+                                                   d_sp_gate + size_t(t) * H_q * D_sp,
+                                                   d_k_sel_q8, d_v_sel_q8,
+                                                   d_sp_att + size_t(t) * H_q * D_sp,
+                                                   n_sel, H_q, H_kv, D_sp, stream);
+                        }
+                    }
+                    launch_or_capture(g_spec_qsa_ffn_allvram[gbi][il], [&] {
+                        gemm_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp, B);
+                        cu::launch_hc_combine_batch(d_res_hc, d_sub_out, d_inject, hc_cnt, hidden, B, stream);
+                        emit_allvram_ffn_ops(il, B, save_lh);
+                    });
+                    sp_i++;
+                }
+                if (il == 0u && defer_ple) {
+                    (void)cudaStreamQuery(stream);
+                    Timer t_ple;
+                    gather_ple_batch(toks, B, save_spec_snaps);
+                    ple_pending = true;
+                    if (profile_enabled && save_spec_snaps) bp_engram += t_ple.ms();
+                }
+                st.moe_hits += size_t(B) * cfg.moe.n_active;
+                if (save_lh) saved_last_h = true;
+                continue;
+            }
 
             // Non-graphed PLE (prefill B > 4 only; for B in {2,3,4} PLE is fused inside g_spec_gdn[1]!)
             if (!use_gspec && db.has_ple && ple_pending) {
@@ -3030,8 +3641,13 @@ struct Qwen4CudaEngine::Impl {
                                             cudaMemcpyDeviceToHost, stream));
                     CUDA_OK(cudaMemcpyAsync(h_top_w, d_top_w, size_t(B) * cfg.moe.n_active * sizeof(float),
                                             cudaMemcpyDeviceToHost, stream));
-                    CUDA_OK(cudaMemcpyAsync(h_cur, d_cur, size_t(B) * hidden * sizeof(float),
-                                            cudaMemcpyDeviceToHost, stream));
+                    const bool layer_all_vram = (moe_cache[il].n_slots >= cfg.moe.n_experts) &&
+                                                (moe_cache[il].next_free_slot >= cfg.moe.n_experts) &&
+                                                (moe_cache[il].d_pool != nullptr);
+                    if (!(B >= 16u && layer_all_vram)) {
+                        CUDA_OK(cudaMemcpyAsync(h_cur, d_cur, size_t(B) * hidden * sizeof(float),
+                                                cudaMemcpyDeviceToHost, stream));
+                    }
                     CUDA_OK(cudaEventRecord(router_ev, stream));
                 }
             }
@@ -3122,7 +3738,7 @@ struct Qwen4CudaEngine::Impl {
                         slot_cur[sl] = off;
                         h_wmma_slot_off[ns] = size_t(sl) * db.exp_total_bytes;
                         for (uint32_t j = 0; j < cnt; j += 32u) {
-                            if (n_tiles < 512u) {
+                            if (n_tiles < 1024u) {
                                 h_wmma_tiles[n_tiles] = cu::MoeWmmaTile{
                                     ns, off + j, std::min<uint32_t>(32u, cnt - j)};
                             }
@@ -3131,7 +3747,7 @@ struct Qwen4CudaEngine::Impl {
                         off += cnt;
                         ns++;
                     }
-                    if (n_tiles <= 512u) {
+                    if (n_tiles <= 1024u) {
                         for (uint32_t t = 0; t < B; t++) {
                             const uint32_t nh = h_bt_tok_nhits[t];
                             for (uint32_t k = 0; k < nh; k++) {
@@ -3461,7 +4077,7 @@ struct Qwen4CudaEngine::Impl {
             }
         }
 
-        if (mtp_ready && !prev_had_cpu) {
+        if (mtp_ready && !prev_had_cpu && !saved_last_h) {
             if (compute_all_logits) {
                 CUDA_OK(cudaMemcpyAsync(d_last_h_trunk, d_res_hc,
                                         size_t(B) * hc_dim * sizeof(float),
@@ -3702,9 +4318,95 @@ struct Qwen4CudaEngine::Impl {
             return -1;
         }
 
+        const bool use_shortlist = (d_output_weight.soa_ql != nullptr) &&
+                                   (mtp_shortlist_prefix > 0u) &&
+                                   (mtp_shortlist_prefix + kMaxShortlistExtra <= cfg.vocab);
         const bool fast_mtp_graph = compute_logits &&
                                     (d_h_in == d_last_h_trunk || d_h_in == d_mtp_h_cur) &&
                                     D_sp == 256u && H_q == H_kv * 8u;
+        if (all_vram_mtp && fast_mtp_graph && (d_h_out == nullptr || d_h_out == d_mtp_h_cur)) {
+            // 1 SINGLE CUDA GRAPH for all of blk.40 (embedding -> attention -> router -> shexp -> grouped_dp -> shortlist LM head -> argmax D2H)!
+            dequant_tok_to_h_emb(tok_id);
+            h_mtp_meta[0] = uint32_t(tok_id);
+            h_mtp_meta[1] = uint32_t(rope_pos);
+            h_mtp_meta[2] = kv_slot;
+            h_mtp_meta[3] = kv_n_sel;
+            CUDA_OK(cudaMemcpyAsync(d_mtp_meta, h_mtp_meta, 4 * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+            if (use_shortlist) sync_shortlist_to_gpu();
+            const int gidx = (d_h_in == d_last_h_trunk) ? 0 : 1;
+            const int hi = (d_h_out != nullptr) ? 1 : 0;
+            const void* d_x_preq = (hidden <= 8192u && (hidden & 31u) == 0u) ? d_cur_q8_1 : nullptr;
+            launch_or_capture(g_mtp_allvram[gidx][hi], [&] {
+                CUDA_OK(cudaMemcpyAsync(d_emb, h_emb, hidden * sizeof(float),
+                                        cudaMemcpyHostToDevice, stream));
+                cu::launch_mtp_eh_prep(d_emb, d_mtp_enorm, d_h_in, d_mtp_hnorm,
+                                       d_mtp_eh_in, hc_cnt, hidden, cfg.rms_eps, stream);
+                gemm_dt(d_mtp_eh_proj, d_mtp_eh_in, d_mtp_res_hc, hidden, 2 * hidden, hc_cnt);
+                run_hc_mix(db.hc_attn, d_mtp_res_hc, d_cur, d_inject);
+                const bool qsa_soa = db.attn_q.soa_qs || db.attn_k.soa_qs || db.attn_v.soa_qs;
+                if (qsa_soa && hidden <= 8192u && (hidden & 31u) == 0u) {
+                    cu::launch_quantize_q8_1(d_cur, d_cur_q8_1, hidden, 1u, stream);
+                }
+                gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, 1u);
+                gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, 1u);
+                gemm_dt_preq(db.attn_v, d_cur_q8_1, d_cur, d_sp_v, kv_dim, hidden, 1u);
+                cu::launch_qsa_qk_norm_rope_batch(
+                    d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
+                    H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
+                    0, 1u, cfg.rms_eps, stream, d_mtp_meta + 1);
+                cu::launch_quantize_q8_0_kv_direct_dp(
+                    d_sp_k, d_sp_v, d_mtp_k_q8, d_mtp_v_q8,
+                    d_mtp_meta + 2, kv_dim, uint32_t(kv_row_bytes), 1u, stream);
+                cu::launch_qsa_attn_q8_dp(
+                    d_sp_q, d_sp_gate, d_mtp_k_q8, d_mtp_v_q8,
+                    d_sp_att, d_mtp_meta + 3, H_q, H_kv, D_sp, stream);
+                gemv_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp);
+                cu::launch_hc_combine(d_mtp_res_hc, d_sub_out, d_inject, hc_cnt, hidden, stream);
+                run_hc_mix(db.hc_ffn, d_mtp_res_hc, d_cur, d_inject);
+                gemv_dt(db.ffn_gate_inp, d_cur, d_router_logits, cfg.moe.n_experts, hidden);
+                cu::launch_moe_route(d_router_logits, d_top_idx, d_top_w,
+                                     cfg.moe.n_experts, cfg.moe.n_active,
+                                     cfg.moe.norm_topk, stream);
+                emit_shexp_ops(db, 1u);
+                cu::launch_moe_gpu_hits_grouped_dp(
+                    mtp_moe_cache.d_pool, d_top_idx, d_top_w,
+                    1u, cfg.moe.n_active, db.exp_total_bytes,
+                    mb.ffn_gate_exps.type, db.exp_gate_bytes,
+                    mb.ffn_up_exps.type, db.exp_up_bytes,
+                    mb.ffn_down_exps.type,
+                    d_cur, d_moe_act, d_sub_out,
+                    hidden, cfg.moe.expert_ff, stream, d_x_preq);
+                cu::launch_hc_combine(d_mtp_res_hc, d_sub_out, d_inject, hc_cnt, hidden, stream);
+                if (hi) {
+                    CUDA_OK(cudaMemcpyAsync(d_mtp_h_cur, d_mtp_res_hc, size_t(hc_dim) * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream));
+                }
+                run_hc_mix(d_mtp_hc_head, d_mtp_res_hc, d_cur, nullptr);
+                if (use_shortlist) {
+                    cu::launch_gemm_q6_k_soa_shortlist(
+                        d_output_weight.soa_ql, d_output_weight.soa_qh,
+                        d_output_weight.soa_q6_sc, d_output_weight.soa_q6_d,
+                        d_cur, d_logits, mtp_shortlist_prefix,
+                        d_shortlist_extra, d_shortlist_n_extra, kMaxShortlistExtra,
+                        hidden, stream);
+                    cu::launch_argmax_with_margin_shortlist(
+                        d_logits, mtp_shortlist_prefix,
+                        d_shortlist_extra, d_shortlist_n_extra, kMaxShortlistExtra,
+                        d_argmax_id, d_argmax_margin, stream);
+                } else {
+                    gemv_dt(d_output_weight, d_cur, d_logits, cfg.vocab, hidden);
+                    cu::launch_argmax_with_margin(d_logits, d_argmax_id, d_argmax_margin, cfg.vocab, stream);
+                }
+                CUDA_OK(cudaMemcpyAsync(h_argmax_id, d_argmax_id, sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream));
+                CUDA_OK(cudaMemcpyAsync(h_argmax_margin, d_argmax_margin, sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream));
+            });
+            CUDA_OK(cudaStreamSynchronize(stream));
+            emb_copy_pending = false;
+            last_mtp_margin = *h_argmax_margin;
+            return *h_argmax_id;
+        }
         if (fast_mtp_graph) {
             // 1 single Mega-Graph from pinned h_emb ALL the way through attention + MoE router + 3x D2H!
             dequant_tok_to_h_emb(tok_id);
@@ -3878,9 +4580,6 @@ struct Qwen4CudaEngine::Impl {
                                   cpu_moe_act.data(), &pool, false);
         }
 
-        const bool use_shortlist = (d_output_weight.soa_ql != nullptr) &&
-                                   (mtp_shortlist_prefix > 0u) &&
-                                   (mtp_shortlist_prefix + kMaxShortlistExtra <= cfg.vocab);
         const bool graph_tail = compute_logits && (d_h_out == nullptr || d_h_out == d_mtp_h_cur);
         if (graph_tail) {
             if (use_shortlist) sync_shortlist_to_gpu();

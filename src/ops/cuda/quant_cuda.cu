@@ -203,8 +203,9 @@ static constexpr uint32_t kActQ8_1MaxBlks = 128u * (512u / 32u);    // 2048 bloc
 static constexpr uint32_t kMaxUAction     = 4u * 520u;              // 2080 bytes
 static DBlockQ8_1* g_x_q8_1      = nullptr;
 static DBlockQ8_1* g_act_q8_1    = nullptr;
-static uint8_t*    g_u_action    = nullptr;
-static float*      g_argmax_val2 = nullptr;
+static uint8_t*            g_u_action         = nullptr;
+static float*              g_argmax_val2      = nullptr;
+static GpuGroupedHitBatch* g_grouped_batch_dp = nullptr;
 
 static void ensure_internal_scratch();
 static void configure_hist_smem();
@@ -2218,7 +2219,8 @@ static void ensure_internal_scratch() {
         cudaMalloc(&g_iq_sc,      size_t(4) * 4 * 4 * sizeof(float));
         cudaMalloc(&g_x_q8_1,     size_t(kX_Q8_1MaxBlks) * sizeof(DBlockQ8_1));
         cudaMalloc(&g_act_q8_1,   size_t(kActQ8_1MaxBlks) * sizeof(DBlockQ8_1));
-        cudaMalloc(&g_u_action,   size_t(kMaxUAction) * sizeof(uint8_t));
+        cudaMalloc(&g_u_action,         size_t(kMaxUAction) * sizeof(uint8_t));
+        cudaMalloc(&g_grouped_batch_dp, sizeof(GpuGroupedHitBatch));
         configure_hist_smem();
     }
 }
@@ -7785,6 +7787,263 @@ void launch_moe_gpu_hits_grouped(
     k_moe_grouped_down_accum<<<(total_h + kWarpsPerBlock - 1) / kWarpsPerBlock,
                                kWarpsPerBlock * 32, 0, stream>>>(
         d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, d_act_buf, d_sub_out, hidden, ff);
+}
+
+// ---- 100% GPU-Autonomous Device-Pointer Slot-Grouped MoE (slot == eid) -----
+
+__global__ void k_moe_build_grouped_dp(
+    const uint32_t* __restrict__ d_top_idx,
+    const float* __restrict__ d_top_w,
+    uint32_t B, uint32_t n_active, size_t exp_total_bytes,
+    GpuGroupedHitBatch* __restrict__ batch_dp) {
+    const uint32_t lane = threadIdx.x;  // 0..31
+    const uint32_t total = B * n_active;
+    __shared__ uint32_t sh_in_eid[32];
+    __shared__ float    sh_in_w[32];
+    __shared__ uint32_t sh_slot_eid[32];
+    __shared__ uint8_t  sh_n_toks[32];
+    __shared__ uint8_t  sh_tok[32 * 4];
+    __shared__ float    sh_w[32 * 4];
+    __shared__ uint32_t sh_n_slots;
+
+    if (lane < total) {
+        sh_in_eid[lane] = d_top_idx[lane];
+        sh_in_w[lane]   = d_top_w[lane];
+    }
+    sh_n_toks[lane] = 0u;
+    __syncwarp();
+
+    if (lane == 0u) {
+        uint32_t n_slots = 0u;
+        for (uint32_t t = 0u; t < B; t++) {
+            for (uint32_t k = 0u; k < n_active; k++) {
+                const uint32_t idx = t * n_active + k;
+                const uint32_t eid = sh_in_eid[idx];
+                const float w      = sh_in_w[idx];
+                uint32_t found = n_slots;
+                for (uint32_t si = 0u; si < n_slots; si++) {
+                    if (sh_slot_eid[si] == eid) { found = si; break; }
+                }
+                if (found == n_slots) {
+                    if (n_slots >= 32u) continue;
+                    sh_slot_eid[n_slots] = eid;
+                    sh_n_toks[n_slots] = 0u;
+                    n_slots++;
+                }
+                const uint8_t p = sh_n_toks[found];
+                if (p < 4u) {
+                    sh_tok[found * 4u + p] = uint8_t(t);
+                    sh_w[found * 4u + p]   = w;
+                    sh_n_toks[found] = uint8_t(p + 1u);
+                }
+            }
+        }
+        sh_n_slots = n_slots;
+    }
+    __syncwarp();
+
+    const uint32_t n_slots = sh_n_slots;
+    if (lane == 0u) batch_dp->n_slots = n_slots;
+    if (lane < n_slots) {
+        batch_dp->slot_off[lane]    = size_t(sh_slot_eid[lane]) * exp_total_bytes;
+        batch_dp->slot_n_toks[lane] = sh_n_toks[lane];
+        const uint32_t m = sh_n_toks[lane];
+        for (uint32_t p = 0u; p < m; p++) {
+            batch_dp->slot_tok[lane * 4u + p] = sh_tok[lane * 4u + p];
+            batch_dp->slot_w[lane * 4u + p]   = sh_w[lane * 4u + p];
+        }
+    }
+}
+
+__global__ void k_moe_grouped_gu_silu_q8_1_dp4a_dp(
+    const uint8_t* __restrict__ d_pool,
+    const GpuGroupedHitBatch* __restrict__ batch_dp,
+    uint32_t gate_type, size_t gate_bytes, size_t gate_row_b,
+    uint32_t up_type, size_t up_row_b,
+    const DBlockQ8_1* __restrict__ d_X_q8_1,
+    DBlockQ8_1* __restrict__ d_act_q8_1,
+    uint32_t hidden, uint32_t ff) {
+    const uint32_t si = blockIdx.x;
+    if (si >= batch_dp->n_slots) return;
+    const uint32_t m = batch_dp->slot_n_toks[si];
+    if (m == 0u) return;
+
+    __shared__ float sh_act[4][32];
+    const uint32_t r_base = blockIdx.y * 32u;
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t h_nb = hidden >> 5;
+    const DBlockQ8_1* xp[4];
+    #pragma unroll
+    for (uint32_t t = 0u; t < 4u; t++) {
+        xp[t] = d_X_q8_1 + size_t(t < m ? batch_dp->slot_tok[si * 4u + t] : 0u) * h_nb;
+    }
+    const uint8_t* ep = d_pool + batch_dp->slot_off[si];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; k++) {
+        const uint32_t r = r_base + wid * 4u + k;
+        float gv[4], uv[4];
+        d_warp_dot_q8_1_dispatch_m(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
+        d_warp_dot_q8_1_dispatch_m(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; t++) {
+                if (t < m) sh_act[t][wid * 4u + k] = d_silu(gv[t]) * uv[t];
+            }
+        }
+    }
+    __syncthreads();
+    if (wid < m) {
+        d_warp_store_q8_1(sh_act[wid][lane],
+                          &d_act_q8_1[size_t(si * 4u + wid) * (ff >> 5) + blockIdx.y], lane);
+    }
+}
+
+__global__ void k_moe_grouped_down_accum_dp4a_dp(
+    const uint8_t* __restrict__ d_pool,
+    const GpuGroupedHitBatch* __restrict__ batch_dp,
+    size_t down_off_in_slot, uint32_t down_type, size_t down_row_b,
+    const DBlockQ8_1* __restrict__ d_act_q8_1, float* __restrict__ d_sub_out,
+    uint32_t hidden, uint32_t ff) {
+    const uint32_t si = blockIdx.y;
+    if (si >= batch_dp->n_slots) return;
+    const uint32_t r = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (r >= hidden) return;
+    const uint32_t m = batch_dp->slot_n_toks[si];
+    if (m == 0u) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t ff_nb = ff >> 5;
+    const DBlockQ8_1* ap[4];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; k++) {
+        ap[k] = d_act_q8_1 + size_t(si * 4u + (k < m ? k : 0u)) * ff_nb;
+    }
+    const uint8_t* dp = d_pool + batch_dp->slot_off[si] + down_off_in_slot + size_t(r) * down_row_b;
+    float dv[4];
+    d_warp_dot_q8_1_dispatch_m(down_type, dp, ap, m, ff, lane, dv);
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; k++) {
+            if (k < m) {
+                const uint32_t tok = batch_dp->slot_tok[si * 4u + k];
+                atomicAdd(&d_sub_out[size_t(tok) * hidden + r], batch_dp->slot_w[si * 4u + k] * dv[k]);
+            }
+        }
+    }
+}
+
+__global__ void k_moe_grouped_gu_silu_dp(
+    const uint8_t* __restrict__ d_pool,
+    const GpuGroupedHitBatch* __restrict__ batch_dp,
+    uint32_t gate_type, size_t gate_bytes, size_t gate_row_b,
+    uint32_t up_type, size_t up_row_b,
+    const float* __restrict__ d_X, float* __restrict__ d_act,
+    uint32_t hidden, uint32_t ff) {
+    const uint32_t si = blockIdx.x;
+    if (si >= batch_dp->n_slots) return;
+    const uint32_t r = blockIdx.y * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (r >= ff) return;
+    const uint32_t m = batch_dp->slot_n_toks[si];
+    if (m == 0u) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const float* xp[4];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; k++) {
+        xp[k] = d_X + size_t(k < m ? batch_dp->slot_tok[si * 4u + k] : 0u) * hidden;
+    }
+    const uint8_t* ep = d_pool + batch_dp->slot_off[si];
+    float gv[4], uv[4];
+    d_warp_dot_dispatch_m(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
+    d_warp_dot_dispatch_m(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; k++) {
+            if (k < m) d_act[size_t(si * 4u + k) * ff + r] = d_silu(gv[k]) * uv[k];
+        }
+    }
+}
+
+__global__ void k_moe_grouped_down_accum_dp(
+    const uint8_t* __restrict__ d_pool,
+    const GpuGroupedHitBatch* __restrict__ batch_dp,
+    size_t down_off_in_slot, uint32_t down_type, size_t down_row_b,
+    const float* __restrict__ d_act, float* __restrict__ d_sub_out,
+    uint32_t hidden, uint32_t ff) {
+    const uint32_t si = blockIdx.y;
+    if (si >= batch_dp->n_slots) return;
+    const uint32_t r = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (r >= hidden) return;
+    const uint32_t m = batch_dp->slot_n_toks[si];
+    if (m == 0u) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const float* ap[4];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; k++) {
+        ap[k] = d_act + size_t(si * 4u + (k < m ? k : 0u)) * ff;
+    }
+    const uint8_t* dp = d_pool + batch_dp->slot_off[si] + down_off_in_slot + size_t(r) * down_row_b;
+    float dv[4];
+    d_warp_dot_dispatch_m(down_type, dp, ap, m, ff, lane, dv);
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; k++) {
+            if (k < m) {
+                const uint32_t tok = batch_dp->slot_tok[si * 4u + k];
+                atomicAdd(&d_sub_out[size_t(tok) * hidden + r], batch_dp->slot_w[si * 4u + k] * dv[k]);
+            }
+        }
+    }
+}
+
+void launch_moe_gpu_hits_grouped_dp(
+    const uint8_t* d_pool,
+    const uint32_t* d_top_idx, const float* d_top_w,
+    uint32_t B, uint32_t n_active, size_t exp_total_bytes,
+    uint32_t gate_type, size_t gate_bytes,
+    uint32_t up_type, size_t up_bytes,
+    uint32_t down_type,
+    const float* d_X, float* d_act_buf, float* d_sub_out,
+    uint32_t hidden, uint32_t ff, cudaStream_t stream,
+    const void* d_X_q8_1_preq) {
+    if (B == 0u || n_active == 0u || hidden == 0u || ff == 0u) return;
+    const uint32_t max_slots = B * n_active;
+    F8_CHECK(B <= 4u && max_slots <= 32u,
+             "launch_moe_gpu_hits_grouped_dp: requires B <= 4 and B * n_active <= 32");
+    ensure_internal_scratch();
+    k_moe_build_grouped_dp<<<1, 32, 0, stream>>>(
+        d_top_idx, d_top_w, B, n_active, exp_total_bytes, g_grouped_batch_dp);
+
+    const size_t g_rb = row_nbytes(gate_type, hidden);
+    const size_t u_rb = row_nbytes(up_type, hidden);
+    const size_t d_rb = row_nbytes(down_type, ff);
+    const bool use_dp4a = ((hidden & 255u) == 0u) && (hidden <= 8192u) &&
+                          ((ff & 255u) == 0u) && (ff <= 512u);
+    if (use_dp4a) {
+        const DBlockQ8_1* xq;
+        if (d_X_q8_1_preq) {
+            xq = static_cast<const DBlockQ8_1*>(d_X_q8_1_preq);
+        } else {
+            launch_quantize_q8_1(d_X, g_x_q8_1, hidden, B, stream);
+            xq = g_x_q8_1;
+        }
+        dim3 gu_grid(max_slots, ff >> 5);
+        k_moe_grouped_gu_silu_q8_1_dp4a_dp<<<gu_grid, 256, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+            xq, g_act_q8_1, hidden, ff);
+        dim3 d_grid((hidden + kWarpsPerBlock - 1u) / kWarpsPerBlock, max_slots);
+        k_moe_grouped_down_accum_dp4a_dp<<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+            g_act_q8_1, d_sub_out, hidden, ff);
+        return;
+    }
+    dim3 gu_grid(max_slots, (ff + kWarpsPerBlock - 1u) / kWarpsPerBlock);
+    k_moe_grouped_gu_silu_dp<<<gu_grid, kWarpsPerBlock * 32, 0, stream>>>(
+        d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+        d_X, d_act_buf, hidden, ff);
+    dim3 d_grid((hidden + kWarpsPerBlock - 1u) / kWarpsPerBlock, max_slots);
+    k_moe_grouped_down_accum_dp<<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+        d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+        d_act_buf, d_sub_out, hidden, ff);
 }
 
 // ---- Grouped-Slot WMMA Tensor Core GPU MoE for Prefill (32x64x32 tile) ------

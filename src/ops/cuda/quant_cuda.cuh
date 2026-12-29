@@ -484,6 +484,19 @@ void launch_moe_gpu_hits_grouped(
     uint32_t hidden, uint32_t ff, cudaStream_t stream,
     const void* d_X_q8_1_preq = nullptr);
 
+// 100% GPU-autonomous slot-grouped MoE for B <= 4 when all experts are preloaded in VRAM (slot == eid).
+// Zero host sync, zero D2H router copy, static CUDA-Graph-safe grid, identical math to launch_moe_gpu_hits_grouped!
+void launch_moe_gpu_hits_grouped_dp(
+    const uint8_t* d_pool,
+    const uint32_t* d_top_idx, const float* d_top_w,
+    uint32_t B, uint32_t n_active, size_t exp_total_bytes,
+    uint32_t gate_type, size_t gate_bytes,
+    uint32_t up_type, size_t up_bytes,
+    uint32_t down_type,
+    const float* d_X, float* d_act_buf, float* d_sub_out,
+    uint32_t hidden, uint32_t ff, cudaStream_t stream,
+    const void* d_X_q8_1_preq = nullptr);
+
 // Grouped-slot WMMA Tensor Core GPU MoE for prefill (32x64x32 tile, IQ3_S / IQ4_XS / Q4_K).
 struct MoeWmmaTile {
     uint32_t slot_idx;   // index into d_slot_off[]
