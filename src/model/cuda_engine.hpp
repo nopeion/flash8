@@ -95,10 +95,12 @@ public:
     // Prefill a sequence of tokens (reusing matching prefix when `reuse_prefix`
     // is true), computing logits only for the final token when `compute_logits` is true.
     // Optional `progress_cb(done_new_tokens, total_new_tokens)` is called after each chunk.
+    // Optional `should_abort()` is polled between chunks to stop early cleanly.
     int32_t prefill(const std::vector<int32_t>& tokens, bool reuse_prefix = true,
                     float* logits_out = nullptr,
                     const std::function<void(size_t, size_t)>& progress_cb = nullptr,
-                    bool compute_logits = true);
+                    bool compute_logits = true,
+                    const std::function<bool()>& should_abort = nullptr);
 
     // Lossless MTP speculative greedy decode step (uses native blk.40 head).
     // Feeds `token_id` + up to 7 drafted tokens into trunk in one batched B<=8 pass,

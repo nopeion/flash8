@@ -30,7 +30,9 @@ add_library(f8_common STATIC
     src/ops/cpu/kda.cpp
     src/ops/cpu/moe.cpp
     src/ops/cpu/ple.cpp
-    src/ops/cpu/quant.cpp
+    src/ops/cpu/quant_dequant.cpp
+    src/ops/cpu/quant_moe_decode.cpp
+    src/ops/cpu/quant_moe_batch.cpp
 )
 target_include_directories(f8_common PUBLIC src)
 target_compile_options(f8_common PRIVATE
@@ -86,8 +88,15 @@ if(F8_WITH_CUDA)
         set(CMAKE_CUDA_ARCHITECTURES 89)
     endif()
     add_library(f8_cuda STATIC
-        src/ops/cuda/quant_cuda.cu
-        src/model/cuda_engine.cpp
+        src/ops/cuda/cuda_gemm.cu
+        src/ops/cuda/cuda_gdn_hc.cu
+        src/ops/cuda/cuda_qsa.cu
+        src/ops/cuda/cuda_moe.cu
+        src/model/cuda_engine_init.cpp
+        src/model/cuda_engine_decode.cpp
+        src/model/cuda_engine_prefill.cpp
+        src/model/cuda_engine_spec.cpp
+        src/model/cuda_engine_session.cpp
     )
     target_include_directories(f8_cuda PUBLIC src)
     target_link_libraries(f8_cuda PUBLIC f8_common CUDA::cudart)

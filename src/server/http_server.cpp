@@ -114,7 +114,7 @@ void send_json(SocketFd s, int code, const char* status, const std::string& body
     send_str(s, body);
 }
 
-void send_sse_headers(SocketFd s) {
+bool send_sse_headers(SocketFd s) {
     std::string hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -122,7 +122,12 @@ void send_sse_headers(SocketFd s) {
         "X-Accel-Buffering: no\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n\r\n";
-    send_str(s, hdr);
+    return send_str(s, hdr);
+}
+
+bool send_sse_keepalive(SocketFd s) {
+    static constexpr char kPing[] = ": keep-alive\n\n";
+    return send_all(s, kPing, sizeof(kPing) - 1);
 }
 
 struct HttpRequest {
@@ -760,6 +765,17 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 max_tokens = int(std::min<size_t>(size_t(max_tokens), std::max<size_t>(1, headroom)));
             }
 
+            // Emit SSE headers immediately after validation/tokenization so proxies and
+            // reverse tunnels receive periodic keep-alive writes during queue wait and
+            // long prefills (this also surfaces half-closed/aborted clients before GPU work).
+            constexpr auto kSseKeepaliveInterval = std::chrono::seconds(5);
+            auto last_keepalive = std::chrono::steady_clock::now();
+            if (stream_out) {
+                if (!send_sse_headers(cli)) return;
+                sent_sse_hdr = true;
+                last_keepalive = std::chrono::steady_clock::now();
+            }
+
             // ---- Strict FIFO ticket acquisition (abort immediately if client disconnects) ----
             uint64_t my_ticket = 0;
             {
@@ -773,7 +789,14 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     });
                     if (rt.serving_ticket == my_ticket) break;
                     lk.unlock();
-                    const bool disc = is_client_disconnected(cli);
+                    bool disc = is_client_disconnected(cli);
+                    if (!disc && stream_out) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_keepalive >= kSseKeepaliveInterval) {
+                            last_keepalive = now;
+                            if (!send_sse_keepalive(cli)) disc = true;
+                        }
+                    }
                     lk.lock();
                     if (disc) {
                         aborted_in_queue = true;
@@ -802,6 +825,8 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             } turn_guard{rt};
 
             if (is_client_disconnected(cli)) return;
+            if (stream_out && !send_sse_keepalive(cli)) return;
+            if (stream_out) last_keepalive = std::chrono::steady_clock::now();
 
             // ---- Exclusive FIFO inference phase ----
             const bool greedy_fast = (sp.temperature <= 0.0f && sp.presence_penalty == 0.0f);
@@ -811,9 +836,29 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             int32_t tok = -1;
             bool client_aborted = false;
 
+            auto check_prefill_alive = [&]() {
+                if (client_aborted) return;
+                if (is_client_disconnected(cli)) {
+                    client_aborted = true;
+                    return;
+                }
+                if (stream_out) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last_keepalive >= kSseKeepaliveInterval) {
+                        last_keepalive = now;
+                        if (!send_sse_keepalive(cli)) client_aborted = true;
+                    }
+                }
+            };
+            auto should_abort_prefill = [&]() -> bool {
+                check_prefill_alive();
+                return client_aborted;
+            };
+
             auto make_progress_cb = [&](size_t base_offset, size_t total_new_all,
                                         Timer& pp_timer, double& last_log_ms) {
                 return [&, base_offset, total_new_all](size_t done_stage, size_t /*stage_tot*/) {
+                    check_prefill_alive();
                     if (total_new_all < 256) return;
                     const size_t done_all = std::min(total_new_all, base_offset + done_stage);
                     const double elapsed_ms = pp_timer.ms();
@@ -1009,16 +1054,16 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     if (engine.pos() < sys_ids.size()) {
                         const size_t before_pos = engine.pos();
                         auto cb_sys = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                        (void)engine.prefill(sys_ids, true, nullptr, cb_sys, false);
+                        (void)engine.prefill(sys_ids, true, nullptr, cb_sys, false, should_abort_prefill);
                         done_so_far += (engine.pos() - before_pos);
                     }
-                    if (engine.pos() == sys_ids.size()) {
+                    if (!client_aborted && engine.pos() == sys_ids.size()) {
                         if (rt.save_slot(rt.sys_slot, engine, "shared system+tools prefix", -1)) {
                             rt.sys_slot.tokens = sys_ids;
                             rt.sys_slot.last_used = ++rt.lru_clock;
                         }
                     }
-                    if (is_client_disconnected(cli)) client_aborted = true;
+                    check_prefill_alive();
                 }
 
                 // 3b. Auto-checkpoint learned static workspace prefix (AGENTS.md + skills before time-context)!
@@ -1027,15 +1072,15 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     learned_target_ids.size() > engine.pos()) {
                     const size_t before_pos = engine.pos();
                     auto cb_lrn = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                    (void)engine.prefill(learned_target_ids, true, nullptr, cb_lrn, false);
+                    (void)engine.prefill(learned_target_ids, true, nullptr, cb_lrn, false, should_abort_prefill);
                     done_so_far += (engine.pos() - before_pos);
-                    if (engine.pos() == learned_target_ids.size()) {
+                    if (!client_aborted && engine.pos() == learned_target_ids.size()) {
                         if (rt.save_slot(rt.learned_slot, engine, "learned shared prefix", -1)) {
                             rt.learned_slot.tokens = learned_target_ids;
                             rt.learned_slot.last_used = ++rt.lru_clock;
                         }
                     }
-                    if (is_client_disconnected(cli)) client_aborted = true;
+                    check_prefill_alive();
                 }
 
                 // 4. Prefill remaining uncached delta of base_ids (no logits needed yet!)
@@ -1043,10 +1088,10 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     if (base_ids.size() > engine.pos()) {
                         const size_t before_pos = engine.pos();
                         auto cb_base = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                        (void)engine.prefill(base_ids, true, nullptr, cb_base, false);
+                        (void)engine.prefill(base_ids, true, nullptr, cb_base, false, should_abort_prefill);
                         done_so_far += (engine.pos() - before_pos);
                     }
-                    if (base_ids.size() >= 24) {
+                    if (engine.pos() >= 24 && (engine.pos() == base_ids.size() || engine.pos() > reused_tokens)) {
                         rt.prefix_snap = engine.save_snapshot();
                         // Save RAM-only mid-chat prefix checkpoints every 8K tokens while free slots and RAM remain.
                         if (!client_aborted && rt.ram_slot_budget_bytes > 0 &&
@@ -1094,13 +1139,14 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                             }
                         }
                     }
-                    if (is_client_disconnected(cli)) client_aborted = true;
+                    check_prefill_alive();
                 }
 
                 // 5. Prefill tiny `assistant\n<think>` tail and compute first output token logits!
                 if (!client_aborted) {
                     auto cb_tail = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                    tok = engine.prefill(prompt_ids, true, greedy_fast ? nullptr : rt.logits.data(), cb_tail, true);
+                    tok = engine.prefill(prompt_ids, true, greedy_fast ? nullptr : rt.logits.data(),
+                                         cb_tail, true, should_abort_prefill);
                 }
             }
             if (!client_aborted && tok < 0) {
@@ -1111,16 +1157,17 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 }
                 double last_log_ms = 0.0;
                 auto cb_raw = make_progress_cb(0, prompt_ids.size(), t_pp, last_log_ms);
-                tok = engine.prefill(prompt_ids, reuse_prefix, greedy_fast ? nullptr : rt.logits.data(), cb_raw, true);
+                tok = engine.prefill(prompt_ids, reuse_prefix, greedy_fast ? nullptr : rt.logits.data(),
+                                     cb_raw, true, should_abort_prefill);
             }
-            if (!client_aborted && is_client_disconnected(cli)) {
-                client_aborted = true;
+            if (!client_aborted) {
+                check_prefill_alive();
             }
             if (client_aborted) {
                 const auto est = engine.stats();
                 rt.update_health(est);
-                printf("[req #%llu] aborted during prefill (client disconnected)\n",
-                       (unsigned long long)cur_req_id);
+                printf("[req #%llu] aborted during prefill at %u tokens (client disconnected)\n",
+                       (unsigned long long)cur_req_id, engine.pos());
                 fflush(stdout);
                 rt.completed_reqs++;
                 maybe_save_moe_profile(rt, engine, cfg, est);
@@ -1137,8 +1184,8 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             const int32_t tool_call_start_id = 248058;  // <tool_call>
             const int32_t think_end_id = 248069;        // </think>
 
-            if (stream_out) {
-                send_sse_headers(cli);
+            if (stream_out && !sent_sse_hdr) {
+                if (!send_sse_headers(cli)) return;
                 sent_sse_hdr = true;
             }
 
@@ -1250,7 +1297,17 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                         utf8_pending.clear();
                         in_think = false;
                     } else if (!disable_tools && in_tool_call) {
-                        // buffer tool_calls until end of generation
+                        // Buffer tool_calls until end of generation, but keep sending
+                        // periodic SSE keep-alives so proxies stay live and aborts surface.
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_keepalive >= kSseKeepaliveInterval) {
+                            last_keepalive = now;
+                            if (!send_sse_keepalive(cli)) {
+                                client_alive = false;
+                                client_aborted = true;
+                                return false;
+                            }
+                        }
                     } else if (!disable_tools) {
                         const size_t tc_p = (tk == tool_call_start_id) ? 0 : piece.find("<tool_call>");
                         if (tk == tool_call_start_id || tc_p != std::string::npos) {
@@ -1260,6 +1317,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                             if (!flush_utf8_sse()) return false;
                             utf8_pending.clear();
                             in_tool_call = true;
+                            last_keepalive = std::chrono::steady_clock::now();
                         } else if (!piece.empty()) {
                             utf8_pending += piece;
                             if (!flush_utf8_sse()) return false;
