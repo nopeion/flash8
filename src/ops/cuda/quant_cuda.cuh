@@ -497,11 +497,13 @@ void launch_moe_gpu_hits_grouped_dp(
     uint32_t hidden, uint32_t ff, cudaStream_t stream,
     const void* d_X_q8_1_preq = nullptr);
 
-// Grouped-slot WMMA Tensor Core GPU MoE for prefill (32x64x32 tile, IQ3_S / IQ4_XS / Q4_K).
+// Grouped-slot WMMA Tensor Core GPU MoE for prefill (16x128x32 tile, IQ3_S / IQ4_XS / Q4_K).
+static constexpr uint32_t kMoeWmmaTileM = 16u;
+
 struct MoeWmmaTile {
     uint32_t slot_idx;   // index into d_slot_off[]
     uint32_t task_start; // start index into d_sorted_toks[] / d_sorted_w[]
-    uint32_t m_cnt;      // 1..32 tokens in this tile
+    uint32_t m_cnt;      // 1..16 tokens in this tile
 };
 
 void launch_moe_gpu_wmma_grouped(
@@ -514,5 +516,35 @@ void launch_moe_gpu_wmma_grouped(
     uint32_t down_type,
     const float* d_X, float* d_act_buf, float* d_sub_out,
     uint32_t hidden, uint32_t ff, cudaStream_t stream);
+
+// 100% GPU-autonomous WMMA Tensor Core MoE for prefill (B >= 16) when all experts are preloaded
+// in VRAM (slot == eid). Zero host sync, zero D2H/H2D router/tile copies!
+void launch_moe_gpu_wmma_grouped_dp(
+    const uint8_t* d_pool,
+    const uint32_t* d_top_idx, const float* d_top_w,
+    uint32_t B, uint32_t n_experts, uint32_t n_active, size_t exp_total_bytes,
+    uint32_t gate_type, size_t gate_bytes,
+    uint32_t up_type, size_t up_bytes,
+    uint32_t down_type,
+    const float* d_X, float* d_act_buf, float* d_sub_out,
+    uint32_t hidden, uint32_t ff, cudaStream_t stream);
+
+// Batched Zero-Gather Direct-Paged QSA Prefill (for VRAM-resident KV pages, pos > gpu_kv_cap).
+// Requires head_dim == 256, n_heads == n_kv_heads * 8, idx_heads == 4, idx_dim == 128.
+// Processes B tokens in chunks of cb <= 32 with multi-token DP4A indexer scoring,
+// parallel per-token exact Top-K tiebreak, and zero-gather direct-from-paged GQA-8 attention.
+void launch_qsa_prefill_paged_direct(
+    float* d_idx_q, const float* d_idx_q_norm,
+    const void* d_pooled_q8,
+    const float* d_sp_q, const float* d_sp_gate,
+    uint8_t* const* d_k_pages, uint8_t* const* d_v_pages,
+    float* d_sp_att,
+    uint32_t start_pos, uint32_t B,
+    uint32_t pool_sz, uint32_t max_k_pools,
+    uint32_t idx_heads, uint32_t idx_dim,
+    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    uint32_t kv_row_bytes,
+    uint32_t rotary_dim, double theta, float eps,
+    cudaStream_t stream);
 
 }  // namespace f8::cu
