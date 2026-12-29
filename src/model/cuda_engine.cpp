@@ -180,7 +180,7 @@ struct Qwen4CudaEngine::Impl {
 
     // FR-Spec draft vocab shortlist for blk.40 (100% lossless, zero extra VRAM, CUDA-Graphable)
     static constexpr uint32_t kMaxShortlistExtra = 4096u;
-    uint32_t mtp_shortlist_prefix = 32768u;
+    uint32_t mtp_shortlist_prefix = 49152u;
     uint32_t* d_shortlist_extra = nullptr;
     uint32_t* d_shortlist_n_extra = nullptr;
     uint32_t* h_shortlist_extra = nullptr;
@@ -1404,7 +1404,7 @@ struct Qwen4CudaEngine::Impl {
                 mtp_shortlist_prefix = std::min<uint32_t>(cfg.vocab, std::max<uint32_t>(1024u, uv));
             }
         } else {
-            mtp_shortlist_prefix = (cfg.vocab > 32768u + kMaxShortlistExtra) ? 32768u : 0u;
+            mtp_shortlist_prefix = (cfg.vocab > 49152u + kMaxShortlistExtra) ? 49152u : 0u;
         }
         if (const char* eom = std::getenv("F8_PREFILL_OFFLOAD_MIN")) {
             int v = std::atoi(eom);
@@ -2317,9 +2317,10 @@ struct Qwen4CudaEngine::Impl {
         const uint32_t max_k_pools = cfg.sparse.indexer_top_k / pool_sz;
 
         // 1. Token embedding on CPU mmap -> pinned h_emb -> GPU + upload current pos!
+        // Wait on emb_ev (via dequant_tok_to_h_emb) before overwriting h_step_pos too.
+        dequant_tok_to_h_emb(token_id);
         *h_step_pos = pos;
         CUDA_OK(cudaMemcpyAsync(d_step_pos, h_step_pos, sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-        dequant_tok_to_h_emb(token_id);
         CUDA_OK(cudaMemcpyAsync(d_emb, h_emb, hidden * sizeof(float), cudaMemcpyHostToDevice, stream));
         CUDA_OK(cudaEventRecord(emb_ev, stream));
         emb_copy_pending = true;
@@ -3082,9 +3083,11 @@ struct Qwen4CudaEngine::Impl {
         Timer t_batch_all;
 
         // 1. Batch token embedding on CPU mmap -> pinned h_emb -> GPU + upload start_pos!
+        // Wait on emb_ev (via dequant_toks_to_h_emb) before overwriting h_step_pos so
+        // async multi-chunk prefill never races h_step_pos across chunks.
+        dequant_toks_to_h_emb(toks, B);
         *h_step_pos = start_pos;
         CUDA_OK(cudaMemcpyAsync(d_step_pos, h_step_pos, sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-        dequant_toks_to_h_emb(toks, B);
         CUDA_OK(cudaMemcpyAsync(d_emb, h_emb, size_t(B) * hidden * sizeof(float), cudaMemcpyHostToDevice, stream));
         CUDA_OK(cudaEventRecord(emb_ev, stream));
         emb_copy_pending = true;
@@ -3309,12 +3312,12 @@ struct Qwen4CudaEngine::Impl {
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
                         if (is_q4_kv) {
-                            *h_step_pos = start_pos;
-                            CUDA_OK(cudaMemcpyAsync(d_step_pos, h_step_pos, sizeof(uint32_t),
-                                                    cudaMemcpyHostToDevice, stream));
-                            launch_quantize_kv_direct_dp(
-                                d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
-                                d_step_pos, kv_dim, B, stream);
+                            cu::launch_quantize_q4_0(
+                                d_sp_k, d_k_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
+                            cu::launch_quantize_q4_0(
+                                d_sp_v, d_v_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
                         } else {
                             cu::launch_quantize_q8_0(
                                 d_sp_k, d_k_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
@@ -3807,12 +3810,12 @@ struct Qwen4CudaEngine::Impl {
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
                         if (is_q4_kv) {
-                            *h_step_pos = start_pos;
-                            CUDA_OK(cudaMemcpyAsync(d_step_pos, h_step_pos, sizeof(uint32_t),
-                                                    cudaMemcpyHostToDevice, stream));
-                            launch_quantize_kv_direct_dp(
-                                d_sp_k, d_sp_v, d_k_direct_q8[sp_i], d_v_direct_q8[sp_i],
-                                d_step_pos, kv_dim, B, stream);
+                            cu::launch_quantize_q4_0(
+                                d_sp_k, d_k_direct_q8[sp_i] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
+                            cu::launch_quantize_q4_0(
+                                d_sp_v, d_v_direct_q8[sp_i] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
                         } else {
                             cu::launch_quantize_q8_0(
                                 d_sp_k, d_k_direct_q8[sp_i] + size_t(start_pos) * kv_row_bytes,
@@ -5216,6 +5219,7 @@ struct Qwen4CudaEngine::Impl {
         if (max_d == 0u) return 0u;
         if (adaptive_mtp && max_d >= 2u) {
             uint32_t drafted = 0u;
+            float min_m = 1e9f;
             for (uint32_t s = 0u; s < max_d; s++) {
                 const uint32_t kv_pos = mtp_kv_count + s;
                 const bool can_more = (s + 1u < max_d) && (pos + (s + 2u) + 2u < ecfg.max_ctx);
@@ -5226,11 +5230,13 @@ struct Qwen4CudaEngine::Impl {
                     can_more ? d_mtp_h_cur : nullptr, true);
                 drafted = s + 1u;
                 const float m = last_mtp_margin;
+                if (m < min_m) min_m = m;
                 if (!can_more) break;
-                if (s == 0u && m < 0.75f) break;
-                if (s == 1u && m < 1.15f) break;
-                if (s == 2u && m < 1.65f) break;
-                if (s >= 3u && m < 2.10f) break;
+                if (s == 0u && min_m < 0.75f) break;
+                if (s == 1u && min_m < 2.80f) break;
+                if (s == 2u && min_m < 3.50f) break;
+                if (s == 3u && min_m < 4.50f) break;
+                if (s >= 4u && min_m < 5.50f) break;
             }
             return drafted;
         }

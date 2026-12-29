@@ -5303,6 +5303,36 @@ void launch_quantize_q8_0(const float* d_src, void* d_dst, uint32_t n, cudaStrea
     k_quantize_q8_0<<<nb, 32, 0, stream>>>(d_src, static_cast<DBlockQ8_0*>(d_dst), nb);
 }
 
+__global__ void k_quantize_q4_0(const float* __restrict__ src, DBlockQ4_0* __restrict__ dst,
+                                uint32_t n_blocks) {
+    const uint32_t b = blockIdx.x;
+    if (b >= n_blocks) return;
+    const uint32_t lane = threadIdx.x;  // 0..31
+    const float v = src[size_t(b) * 32u + lane];
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float d = amax / 7.0f;
+    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    const uint32_t q = uint32_t(max(0, min(15, __float2int_rn(v * id) + 8)));
+    const uint32_t q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 16);
+    if (lane == 0u) {
+        __half h = __float2half(d);
+        uint16_t bits;
+        memcpy(&bits, &h, 2);
+        dst[b].d = bits;
+    }
+    if (lane < 16u) {
+        dst[b].qs[lane] = uint8_t((q & 0xFu) | ((q_hi & 0xFu) << 4));
+    }
+}
+
+void launch_quantize_q4_0(const float* d_src, void* d_dst, uint32_t n, cudaStream_t stream) {
+    uint32_t nb = n >> 5;
+    if (nb == 0u) return;
+    k_quantize_q4_0<<<nb, 32, 0, stream>>>(d_src, static_cast<DBlockQ4_0*>(d_dst), nb);
+}
+
 __global__ void k_quantize_q8_0_to_paged(const float* __restrict__ src_k,
                                          const float* __restrict__ src_v,
                                          uint8_t* const* __restrict__ k_pages,
@@ -8718,14 +8748,18 @@ void launch_moe_gpu_hits_small(
 }
 
 // ---- Slot-Grouped Multi-Token GPU MoE (reads each shared VRAM expert ONCE, B <= 8) ----
+// Templated on MaxM in {1, 4, 8} so B=1 and B<=4 keep tight register footprints & full occupancy.
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_iq3_s_m(
     const DBlockIq3S* wr, const float* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
     const uint32_t nb = in_cols >> 8;
     const int ib32 = lane >> 2;
     const int l = lane & 3;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const uint8_t sc_byte = wr[b].scales[ib32 >> 1];
@@ -8745,8 +8779,8 @@ __device__ __forceinline__ void d_warp_dot_iq3_s_m(
         const float w7 = ((sg & 0x80u) ? -1.0f : 1.0f) * float((g2 >> 24) & 0xFFu);
         const uint32_t xoff = b * 256 + ib32 * 32 + l * 8;
         #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            if (k < m) {
+        for (uint32_t k = 0; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 float4 x0 = *reinterpret_cast<const float4*>(xp[k] + xoff);
                 float4 x1 = *reinterpret_cast<const float4*>(xp[k] + xoff + 4);
                 float p = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w,
@@ -8756,18 +8790,21 @@ __device__ __forceinline__ void d_warp_dot_iq3_s_m(
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_iq4_xs_m(
     const DBlockIq4Xs* wr, const float* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
     const uint32_t nb = in_cols >> 8;
     const int sub = lane >> 4;
     const int j = lane & 15;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const uint16_t sh = wr[b].scales_h;
@@ -8783,22 +8820,25 @@ __device__ __forceinline__ void d_warp_dot_iq4_xs_m(
             const uint32_t o0 = b * 256 + ib * 32 + j;
             const uint32_t o1 = o0 + 16;
             #pragma unroll
-            for (uint32_t k = 0; k < 8; k++) {
-                if (k < m) acc[k] = fmaf(v0, xp[k][o0], fmaf(v1, xp[k][o1], acc[k]));
+            for (uint32_t k = 0; k < MaxM; k++) {
+                if (MaxM == 1u || k < m) acc[k] = fmaf(v0, xp[k][o0], fmaf(v1, xp[k][o1], acc[k]));
             }
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_q4_k_m(
     const DBlockQ4_K* wr, const float* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
     const uint32_t nb = in_cols >> 8;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const float mn = d_half_to_float(wr[b].dmin);
@@ -8815,22 +8855,25 @@ __device__ __forceinline__ void d_warp_dot_q4_k_m(
             const uint32_t o1 = b * 256 + g * 64 + lane;
             const uint32_t o2 = o1 + 32;
             #pragma unroll
-            for (uint32_t k = 0; k < 8; k++) {
-                if (k < m) acc[k] = fmaf(v1, xp[k][o1], fmaf(v2, xp[k][o2], acc[k]));
+            for (uint32_t k = 0; k < MaxM; k++) {
+                if (MaxM == 1u || k < m) acc[k] = fmaf(v1, xp[k][o1], fmaf(v2, xp[k][o2], acc[k]));
             }
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_q5_k_m(
     const DBlockQ5_K* wr, const float* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
     const uint32_t nb = in_cols >> 8;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const float mn = d_half_to_float(wr[b].dmin);
@@ -8852,26 +8895,28 @@ __device__ __forceinline__ void d_warp_dot_q5_k_m(
             const uint32_t o1 = b * 256u + g * 64u + lane;
             const uint32_t o2 = o1 + 32u;
             #pragma unroll
-            for (uint32_t k = 0; k < 8; k++) {
-                if (k < m) acc[k] = fmaf(v1, xp[k][o1], fmaf(v2, xp[k][o2], acc[k]));
+            for (uint32_t k = 0; k < MaxM; k++) {
+                if (MaxM == 1u || k < m) acc[k] = fmaf(v1, xp[k][o1], fmaf(v2, xp[k][o2], acc[k]));
             }
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_dispatch_m(
     uint32_t type, const void* row_ptr, const float* const* xp, uint32_t m,
     uint32_t in_cols, uint32_t lane, float* out) {
-    if (type == GGML_IQ3_S)       d_warp_dot_iq3_s_m(static_cast<const DBlockIq3S*>(row_ptr), xp, m, in_cols, lane, out);
-    else if (type == GGML_IQ4_XS) d_warp_dot_iq4_xs_m(static_cast<const DBlockIq4Xs*>(row_ptr), xp, m, in_cols, lane, out);
-    else if (type == GGML_Q5_K)   d_warp_dot_q5_k_m(static_cast<const DBlockQ5_K*>(row_ptr), xp, m, in_cols, lane, out);
-    else                          d_warp_dot_q4_k_m(static_cast<const DBlockQ4_K*>(row_ptr), xp, m, in_cols, lane, out);
+    if (type == GGML_IQ3_S)       d_warp_dot_iq3_s_m<MaxM>(static_cast<const DBlockIq3S*>(row_ptr), xp, m, in_cols, lane, out);
+    else if (type == GGML_IQ4_XS) d_warp_dot_iq4_xs_m<MaxM>(static_cast<const DBlockIq4Xs*>(row_ptr), xp, m, in_cols, lane, out);
+    else if (type == GGML_Q5_K)   d_warp_dot_q5_k_m<MaxM>(static_cast<const DBlockQ5_K*>(row_ptr), xp, m, in_cols, lane, out);
+    else                          d_warp_dot_q4_k_m<MaxM>(static_cast<const DBlockQ4_K*>(row_ptr), xp, m, in_cols, lane, out);
 }
 
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_gu_silu(
     const uint8_t* __restrict__ d_pool, GpuGroupedHitBatch batch,
     uint32_t gate_type, size_t gate_bytes, size_t gate_row_b,
@@ -8884,23 +8929,24 @@ __global__ void k_moe_grouped_gu_silu(
     const uint32_t r = gid % ff;
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t m = batch.slot_n_toks[si];
-    const float* xp[8];
+    const float* xp[MaxM];
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        xp[k] = d_X + size_t(k < m ? batch.slot_tok[si * 8u + k] : 0u) * hidden;
+    for (uint32_t k = 0; k < MaxM; k++) {
+        xp[k] = d_X + size_t((MaxM == 1u || k < m) ? batch.slot_tok[si * 8u + k] : 0u) * hidden;
     }
     const uint8_t* ep = d_pool + batch.slot_off[si];
-    float gv[8], uv[8];
-    d_warp_dot_dispatch_m(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
-    d_warp_dot_dispatch_m(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
+    float gv[MaxM], uv[MaxM];
+    d_warp_dot_dispatch_m<MaxM>(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
+    d_warp_dot_dispatch_m<MaxM>(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
     if (lane == 0) {
         #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            if (k < m) d_act[size_t(si * 8u + k) * ff + r] = d_silu(gv[k]) * uv[k];
+        for (uint32_t k = 0; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) d_act[size_t(si * 8u + k) * ff + r] = d_silu(gv[k]) * uv[k];
         }
     }
 }
 
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_down_accum(
     const uint8_t* __restrict__ d_pool, GpuGroupedHitBatch batch,
     size_t down_off_in_slot, uint32_t down_type, size_t down_row_b,
@@ -8912,18 +8958,18 @@ __global__ void k_moe_grouped_down_accum(
     const uint32_t r = gid % hidden;
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t m = batch.slot_n_toks[si];
-    const float* ap[8];
+    const float* ap[MaxM];
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        ap[k] = d_act + size_t(si * 8u + (k < m ? k : 0u)) * ff;
+    for (uint32_t k = 0; k < MaxM; k++) {
+        ap[k] = d_act + size_t(si * 8u + ((MaxM == 1u || k < m) ? k : 0u)) * ff;
     }
     const uint8_t* dp = d_pool + batch.slot_off[si] + down_off_in_slot + size_t(r) * down_row_b;
-    float dv[8];
-    d_warp_dot_dispatch_m(down_type, dp, ap, m, ff, lane, dv);
+    float dv[MaxM];
+    d_warp_dot_dispatch_m<MaxM>(down_type, dp, ap, m, ff, lane, dv);
     if (lane == 0) {
         #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            if (k < m) {
+        for (uint32_t k = 0; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 uint32_t tok = batch.slot_tok[si * 8u + k];
                 atomicAdd(&d_sub_out[size_t(tok) * hidden + r], batch.slot_w[si * 8u + k] * dv[k]);
             }
@@ -8931,13 +8977,16 @@ __global__ void k_moe_grouped_down_accum(
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_iq3_s_q8_1_m(
     const DBlockIq3S* wr, const DBlockQ8_1* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
     const uint32_t nb = in_cols >> 8;
     const uint32_t ib32 = lane >> 2;
     const uint32_t l = lane & 3u;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const uint8_t sc_byte = wr[b].scales[ib32 >> 1];
@@ -8951,8 +9000,8 @@ __device__ __forceinline__ void d_warp_dot_iq3_s_q8_1_m(
         const int32_t w1 = d_apply_sign4(g2, sg >> 4);
         const uint32_t x_blk = b * 8u + ib32;
         #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            if (k < m) {
+        for (uint32_t k = 0; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 const DBlockQ8_1* xb = xp[k] + x_blk;
                 const int32_t idot = __dp4a(w0, xb->qs[2 * l + 0], __dp4a(w1, xb->qs[2 * l + 1], 0));
                 acc[k] = fmaf(db * xb->d, float(idot), acc[k]);
@@ -8960,11 +9009,12 @@ __device__ __forceinline__ void d_warp_dot_iq3_s_q8_1_m(
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_iq4_xs_q8_1_m(
     const DBlockIq4Xs* wr, const DBlockQ8_1* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
@@ -8974,7 +9024,9 @@ __device__ __forceinline__ void d_warp_dot_iq4_xs_q8_1_m(
     const bool hi = (k4 >= 4u);
     const uint32_t j0 = (k4 & 3u) * 4u;
     const uint32_t shift = hi ? 4u : 0u;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const uint16_t sh = wr[b].scales_h;
@@ -8992,8 +9044,8 @@ __device__ __forceinline__ void d_warp_dot_iq4_xs_q8_1_m(
             const int32_t wi = int32_t(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
             const uint32_t x_blk = b * 8u + ib;
             #pragma unroll
-            for (uint32_t k = 0; k < 8; k++) {
-                if (k < m) {
+            for (uint32_t k = 0; k < MaxM; k++) {
+                if (MaxM == 1u || k < m) {
                     const DBlockQ8_1* xb = xp[k] + x_blk;
                     const int32_t idot = __dp4a(wi, xb->qs[k4], 0);
                     acc[k] = fmaf(dl * xb->d, float(idot), acc[k]);
@@ -9002,18 +9054,21 @@ __device__ __forceinline__ void d_warp_dot_iq4_xs_q8_1_m(
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_q4_k_q8_1_m(
     const DBlockQ4_K* wr, const DBlockQ8_1* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
     const uint32_t nb = in_cols >> 8;
     const uint32_t g = lane >> 3;
     const uint32_t j = lane & 7u;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const float mn = d_half_to_float(wr[b].dmin);
@@ -9029,8 +9084,8 @@ __device__ __forceinline__ void d_warp_dot_q4_k_q8_1_m(
         const int32_t wh = int32_t((q4 >> 4) & 0x0F0F0F0Fu);
         const uint32_t x_blk = b * 8u + g * 2u;
         #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            if (k < m) {
+        for (uint32_t k = 0; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 const DBlockQ8_1* x_lo = xp[k] + x_blk;
                 const DBlockQ8_1* x_hi = x_lo + 1;
                 const int32_t il = __dp4a(wl, x_lo->qs[j], 0);
@@ -9044,11 +9099,12 @@ __device__ __forceinline__ void d_warp_dot_q4_k_q8_1_m(
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_q5_k_q8_1_m(
     const DBlockQ5_K* wr, const DBlockQ8_1* const* xp, uint32_t m, uint32_t in_cols,
     uint32_t lane, float* out) {
@@ -9057,7 +9113,9 @@ __device__ __forceinline__ void d_warp_dot_q5_k_q8_1_m(
     const uint32_t j = lane & 7u;
     const uint32_t ib1 = g * 2u;
     const uint32_t ib2 = ib1 + 1u;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MaxM];
+    #pragma unroll
+    for (uint32_t k = 0; k < MaxM; k++) acc[k] = 0.0f;
     for (uint32_t b = 0; b < nb; b++) {
         const float d = d_half_to_float(wr[b].d);
         const float mn = d_half_to_float(wr[b].dmin);
@@ -9074,8 +9132,8 @@ __device__ __forceinline__ void d_warp_dot_q5_k_q8_1_m(
         const int32_t wh = int32_t(((q4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> ib2) & 0x01010101u) << 4));
         const uint32_t x_blk = b * 8u + ib1;
         #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            if (k < m) {
+        for (uint32_t k = 0; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 const DBlockQ8_1* x_lo = xp[k] + x_blk;
                 const DBlockQ8_1* x_hi = x_lo + 1;
                 const int32_t il = __dp4a(wl, x_lo->qs[j], 0);
@@ -9089,21 +9147,23 @@ __device__ __forceinline__ void d_warp_dot_q5_k_q8_1_m(
         }
     }
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        if (k < m) out[k] = warp_sum(acc[k]);
+    for (uint32_t k = 0; k < MaxM; k++) {
+        if (MaxM == 1u || k < m) out[k] = warp_sum(acc[k]);
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void d_warp_dot_q8_1_dispatch_m(
     uint32_t type, const void* row_ptr, const DBlockQ8_1* const* xp, uint32_t m,
     uint32_t in_cols, uint32_t lane, float* out) {
-    if (type == GGML_IQ3_S)       d_warp_dot_iq3_s_q8_1_m(static_cast<const DBlockIq3S*>(row_ptr), xp, m, in_cols, lane, out);
-    else if (type == GGML_IQ4_XS) d_warp_dot_iq4_xs_q8_1_m(static_cast<const DBlockIq4Xs*>(row_ptr), xp, m, in_cols, lane, out);
-    else if (type == GGML_Q5_K)   d_warp_dot_q5_k_q8_1_m(static_cast<const DBlockQ5_K*>(row_ptr), xp, m, in_cols, lane, out);
-    else                          d_warp_dot_q4_k_q8_1_m(static_cast<const DBlockQ4_K*>(row_ptr), xp, m, in_cols, lane, out);
+    if (type == GGML_IQ3_S)       d_warp_dot_iq3_s_q8_1_m<MaxM>(static_cast<const DBlockIq3S*>(row_ptr), xp, m, in_cols, lane, out);
+    else if (type == GGML_IQ4_XS) d_warp_dot_iq4_xs_q8_1_m<MaxM>(static_cast<const DBlockIq4Xs*>(row_ptr), xp, m, in_cols, lane, out);
+    else if (type == GGML_Q5_K)   d_warp_dot_q5_k_q8_1_m<MaxM>(static_cast<const DBlockQ5_K*>(row_ptr), xp, m, in_cols, lane, out);
+    else                          d_warp_dot_q4_k_q8_1_m<MaxM>(static_cast<const DBlockQ4_K*>(row_ptr), xp, m, in_cols, lane, out);
 }
 
 // Fused slot-grouped gate/up + SiLU + parallel multi-token Q8_1 quantizer (8 warps = 32 rows/CTA, B <= 8).
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_gu_silu_q8_1_dp4a(
     const uint8_t* __restrict__ d_pool, GpuGroupedHitBatch batch,
     uint32_t gate_type, size_t gate_bytes, size_t gate_row_b,
@@ -9111,7 +9171,7 @@ __global__ void k_moe_grouped_gu_silu_q8_1_dp4a(
     const DBlockQ8_1* __restrict__ d_X_q8_1,
     DBlockQ8_1* __restrict__ d_act_q8_1,
     uint32_t hidden, uint32_t ff) {
-    __shared__ float sh_act[8][32];
+    __shared__ float sh_act[MaxM][32];
     const uint32_t si = blockIdx.y;
     const uint32_t m = batch.slot_n_toks[si];
     if (m == 0u) return;
@@ -9119,32 +9179,33 @@ __global__ void k_moe_grouped_gu_silu_q8_1_dp4a(
     const uint32_t wid = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t h_nb = hidden >> 5;
-    const DBlockQ8_1* xp[8];
+    const DBlockQ8_1* xp[MaxM];
     #pragma unroll
-    for (uint32_t t = 0u; t < 8u; t++) {
-        xp[t] = d_X_q8_1 + size_t(t < m ? batch.slot_tok[si * 8u + t] : 0u) * h_nb;
+    for (uint32_t t = 0u; t < MaxM; t++) {
+        xp[t] = d_X_q8_1 + size_t((MaxM == 1u || t < m) ? batch.slot_tok[si * 8u + t] : 0u) * h_nb;
     }
     const uint8_t* ep = d_pool + batch.slot_off[si];
     #pragma unroll
     for (uint32_t k = 0u; k < 4u; k++) {
         const uint32_t r = r_base + wid * 4u + k;
-        float gv[8], uv[8];
-        d_warp_dot_q8_1_dispatch_m(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
-        d_warp_dot_q8_1_dispatch_m(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
+        float gv[MaxM], uv[MaxM];
+        d_warp_dot_q8_1_dispatch_m<MaxM>(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
+        d_warp_dot_q8_1_dispatch_m<MaxM>(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
         if (lane == 0u) {
             #pragma unroll
-            for (uint32_t t = 0u; t < 8u; t++) {
-                if (t < m) sh_act[t][wid * 4u + k] = d_silu(gv[t]) * uv[t];
+            for (uint32_t t = 0u; t < MaxM; t++) {
+                if (MaxM == 1u || t < m) sh_act[t][wid * 4u + k] = d_silu(gv[t]) * uv[t];
             }
         }
     }
     __syncthreads();
-    if (wid < m) {
+    if (wid < m && wid < MaxM) {
         d_warp_store_q8_1(sh_act[wid][lane],
                           &d_act_q8_1[size_t(si * 8u + wid) * (ff >> 5) + blockIdx.x], lane);
     }
 }
 
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_down_accum_dp4a(
     const uint8_t* __restrict__ d_pool, GpuGroupedHitBatch batch,
     size_t down_off_in_slot, uint32_t down_type, size_t down_row_b,
@@ -9157,18 +9218,18 @@ __global__ void k_moe_grouped_down_accum_dp4a(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t m = batch.slot_n_toks[si];
     const uint32_t ff_nb = ff >> 5;
-    const DBlockQ8_1* ap[8];
+    const DBlockQ8_1* ap[MaxM];
     #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) {
-        ap[k] = d_act_q8_1 + size_t(si * 8u + (k < m ? k : 0u)) * ff_nb;
+    for (uint32_t k = 0; k < MaxM; k++) {
+        ap[k] = d_act_q8_1 + size_t(si * 8u + ((MaxM == 1u || k < m) ? k : 0u)) * ff_nb;
     }
     const uint8_t* dp = d_pool + batch.slot_off[si] + down_off_in_slot + size_t(r) * down_row_b;
-    float dv[8];
-    d_warp_dot_q8_1_dispatch_m(down_type, dp, ap, m, ff, lane, dv);
+    float dv[MaxM];
+    d_warp_dot_q8_1_dispatch_m<MaxM>(down_type, dp, ap, m, ff, lane, dv);
     if (lane == 0u) {
         #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            if (k < m) {
+        for (uint32_t k = 0; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 const uint32_t tok = batch.slot_tok[si * 8u + k];
                 atomicAdd(&d_sub_out[size_t(tok) * hidden + r], batch.slot_w[si * 8u + k] * dv[k]);
             }
@@ -9194,8 +9255,10 @@ void launch_moe_gpu_hits_grouped(
     const uint32_t total_ff = batch.n_slots * ff;
     const uint32_t total_h = batch.n_slots * hidden;
     uint32_t max_tok = 0u;
+    uint32_t max_m = 1u;
     for (uint32_t si = 0; si < batch.n_slots && si < 64u; si++) {
         const uint32_t m = batch.slot_n_toks[si];
+        if (m > max_m) max_m = m;
         for (uint32_t k = 0; k < m && k < 8u; k++) {
             const uint32_t tk = batch.slot_tok[si * 8u + k];
             if (tk > max_tok) max_tok = tk;
@@ -9215,19 +9278,43 @@ void launch_moe_gpu_hits_grouped(
             xq = g_x_q8_1;
         }
         dim3 gu_grid(ff >> 5, batch.n_slots);
-        k_moe_grouped_gu_silu_q8_1_dp4a<<<gu_grid, 256, 0, stream>>>(
-            d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, xq, g_act_q8_1, hidden, ff);
-        k_moe_grouped_down_accum_dp4a<<<(total_h + kWarpsPerBlock - 1) / kWarpsPerBlock,
-                                        kWarpsPerBlock * 32, 0, stream>>>(
-            d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, g_act_q8_1, d_sub_out, hidden, ff);
+        const uint32_t d_blocks = (total_h + kWarpsPerBlock - 1) / kWarpsPerBlock;
+        if (max_m <= 1u) {
+            k_moe_grouped_gu_silu_q8_1_dp4a<1><<<gu_grid, 256, 0, stream>>>(
+                d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, xq, g_act_q8_1, hidden, ff);
+            k_moe_grouped_down_accum_dp4a<1><<<d_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, g_act_q8_1, d_sub_out, hidden, ff);
+        } else if (max_m <= 4u) {
+            k_moe_grouped_gu_silu_q8_1_dp4a<4><<<gu_grid, 256, 0, stream>>>(
+                d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, xq, g_act_q8_1, hidden, ff);
+            k_moe_grouped_down_accum_dp4a<4><<<d_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, g_act_q8_1, d_sub_out, hidden, ff);
+        } else {
+            k_moe_grouped_gu_silu_q8_1_dp4a<8><<<gu_grid, 256, 0, stream>>>(
+                d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, xq, g_act_q8_1, hidden, ff);
+            k_moe_grouped_down_accum_dp4a<8><<<d_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, g_act_q8_1, d_sub_out, hidden, ff);
+        }
         return;
     }
-    k_moe_grouped_gu_silu<<<(total_ff + kWarpsPerBlock - 1) / kWarpsPerBlock,
-                            kWarpsPerBlock * 32, 0, stream>>>(
-        d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, d_X, d_act_buf, hidden, ff);
-    k_moe_grouped_down_accum<<<(total_h + kWarpsPerBlock - 1) / kWarpsPerBlock,
-                               kWarpsPerBlock * 32, 0, stream>>>(
-        d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, d_act_buf, d_sub_out, hidden, ff);
+    const uint32_t gu_blocks = (total_ff + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const uint32_t d_blocks = (total_h + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    if (max_m <= 1u) {
+        k_moe_grouped_gu_silu<1><<<gu_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, d_X, d_act_buf, hidden, ff);
+        k_moe_grouped_down_accum<1><<<d_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, d_act_buf, d_sub_out, hidden, ff);
+    } else if (max_m <= 4u) {
+        k_moe_grouped_gu_silu<4><<<gu_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, d_X, d_act_buf, hidden, ff);
+        k_moe_grouped_down_accum<4><<<d_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, d_act_buf, d_sub_out, hidden, ff);
+    } else {
+        k_moe_grouped_gu_silu<8><<<gu_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, batch, gate_type, gate_bytes, g_rb, up_type, u_rb, d_X, d_act_buf, hidden, ff);
+        k_moe_grouped_down_accum<8><<<d_blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, batch, gate_bytes + up_bytes, down_type, d_rb, d_act_buf, d_sub_out, hidden, ff);
+    }
 }
 
 // ---- 100% GPU-Autonomous Device-Pointer Slot-Grouped MoE (slot == eid, B <= 8) ----
@@ -9296,6 +9383,7 @@ __global__ void k_moe_build_grouped_dp(
     }
 }
 
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_gu_silu_q8_1_dp4a_dp(
     const uint8_t* __restrict__ d_pool,
     const GpuGroupedHitBatch* __restrict__ batch_dp,
@@ -9309,37 +9397,38 @@ __global__ void k_moe_grouped_gu_silu_q8_1_dp4a_dp(
     const uint32_t m = batch_dp->slot_n_toks[si];
     if (m == 0u) return;
 
-    __shared__ float sh_act[8][32];
+    __shared__ float sh_act[MaxM][32];
     const uint32_t r_base = blockIdx.y * 32u;
     const uint32_t wid = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t h_nb = hidden >> 5;
-    const DBlockQ8_1* xp[8];
+    const DBlockQ8_1* xp[MaxM];
     #pragma unroll
-    for (uint32_t t = 0u; t < 8u; t++) {
-        xp[t] = d_X_q8_1 + size_t(t < m ? batch_dp->slot_tok[si * 8u + t] : 0u) * h_nb;
+    for (uint32_t t = 0u; t < MaxM; t++) {
+        xp[t] = d_X_q8_1 + size_t((MaxM == 1u || t < m) ? batch_dp->slot_tok[si * 8u + t] : 0u) * h_nb;
     }
     const uint8_t* ep = d_pool + batch_dp->slot_off[si];
     #pragma unroll
     for (uint32_t k = 0u; k < 4u; k++) {
         const uint32_t r = r_base + wid * 4u + k;
-        float gv[8], uv[8];
-        d_warp_dot_q8_1_dispatch_m(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
-        d_warp_dot_q8_1_dispatch_m(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
+        float gv[MaxM], uv[MaxM];
+        d_warp_dot_q8_1_dispatch_m<MaxM>(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
+        d_warp_dot_q8_1_dispatch_m<MaxM>(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
         if (lane == 0u) {
             #pragma unroll
-            for (uint32_t t = 0u; t < 8u; t++) {
-                if (t < m) sh_act[t][wid * 4u + k] = d_silu(gv[t]) * uv[t];
+            for (uint32_t t = 0u; t < MaxM; t++) {
+                if (MaxM == 1u || t < m) sh_act[t][wid * 4u + k] = d_silu(gv[t]) * uv[t];
             }
         }
     }
     __syncthreads();
-    if (wid < m) {
+    if (wid < m && wid < MaxM) {
         d_warp_store_q8_1(sh_act[wid][lane],
                           &d_act_q8_1[size_t(si * 8u + wid) * (ff >> 5) + blockIdx.y], lane);
     }
 }
 
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_down_accum_dp4a_dp(
     const uint8_t* __restrict__ d_pool,
     const GpuGroupedHitBatch* __restrict__ batch_dp,
@@ -9354,18 +9443,18 @@ __global__ void k_moe_grouped_down_accum_dp4a_dp(
     if (m == 0u) return;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t ff_nb = ff >> 5;
-    const DBlockQ8_1* ap[8];
+    const DBlockQ8_1* ap[MaxM];
     #pragma unroll
-    for (uint32_t k = 0u; k < 8u; k++) {
-        ap[k] = d_act_q8_1 + size_t(si * 8u + (k < m ? k : 0u)) * ff_nb;
+    for (uint32_t k = 0u; k < MaxM; k++) {
+        ap[k] = d_act_q8_1 + size_t(si * 8u + ((MaxM == 1u || k < m) ? k : 0u)) * ff_nb;
     }
     const uint8_t* dp = d_pool + batch_dp->slot_off[si] + down_off_in_slot + size_t(r) * down_row_b;
-    float dv[8];
-    d_warp_dot_q8_1_dispatch_m(down_type, dp, ap, m, ff, lane, dv);
+    float dv[MaxM];
+    d_warp_dot_q8_1_dispatch_m<MaxM>(down_type, dp, ap, m, ff, lane, dv);
     if (lane == 0u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; k++) {
-            if (k < m) {
+        for (uint32_t k = 0u; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 const uint32_t tok = batch_dp->slot_tok[si * 8u + k];
                 atomicAdd(&d_sub_out[size_t(tok) * hidden + r], batch_dp->slot_w[si * 8u + k] * dv[k]);
             }
@@ -9373,6 +9462,7 @@ __global__ void k_moe_grouped_down_accum_dp4a_dp(
     }
 }
 
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_gu_silu_dp(
     const uint8_t* __restrict__ d_pool,
     const GpuGroupedHitBatch* __restrict__ batch_dp,
@@ -9387,23 +9477,24 @@ __global__ void k_moe_grouped_gu_silu_dp(
     const uint32_t m = batch_dp->slot_n_toks[si];
     if (m == 0u) return;
     const uint32_t lane = threadIdx.x & 31u;
-    const float* xp[8];
+    const float* xp[MaxM];
     #pragma unroll
-    for (uint32_t k = 0u; k < 8u; k++) {
-        xp[k] = d_X + size_t(k < m ? batch_dp->slot_tok[si * 8u + k] : 0u) * hidden;
+    for (uint32_t k = 0u; k < MaxM; k++) {
+        xp[k] = d_X + size_t((MaxM == 1u || k < m) ? batch_dp->slot_tok[si * 8u + k] : 0u) * hidden;
     }
     const uint8_t* ep = d_pool + batch_dp->slot_off[si];
-    float gv[8], uv[8];
-    d_warp_dot_dispatch_m(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
-    d_warp_dot_dispatch_m(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
+    float gv[MaxM], uv[MaxM];
+    d_warp_dot_dispatch_m<MaxM>(gate_type, ep + size_t(r) * gate_row_b, xp, m, hidden, lane, gv);
+    d_warp_dot_dispatch_m<MaxM>(up_type, ep + gate_bytes + size_t(r) * up_row_b, xp, m, hidden, lane, uv);
     if (lane == 0u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; k++) {
-            if (k < m) d_act[size_t(si * 8u + k) * ff + r] = d_silu(gv[k]) * uv[k];
+        for (uint32_t k = 0u; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) d_act[size_t(si * 8u + k) * ff + r] = d_silu(gv[k]) * uv[k];
         }
     }
 }
 
+template <uint32_t MaxM>
 __global__ void k_moe_grouped_down_accum_dp(
     const uint8_t* __restrict__ d_pool,
     const GpuGroupedHitBatch* __restrict__ batch_dp,
@@ -9417,18 +9508,18 @@ __global__ void k_moe_grouped_down_accum_dp(
     const uint32_t m = batch_dp->slot_n_toks[si];
     if (m == 0u) return;
     const uint32_t lane = threadIdx.x & 31u;
-    const float* ap[8];
+    const float* ap[MaxM];
     #pragma unroll
-    for (uint32_t k = 0u; k < 8u; k++) {
-        ap[k] = d_act + size_t(si * 8u + (k < m ? k : 0u)) * ff;
+    for (uint32_t k = 0u; k < MaxM; k++) {
+        ap[k] = d_act + size_t(si * 8u + ((MaxM == 1u || k < m) ? k : 0u)) * ff;
     }
     const uint8_t* dp = d_pool + batch_dp->slot_off[si] + down_off_in_slot + size_t(r) * down_row_b;
-    float dv[8];
-    d_warp_dot_dispatch_m(down_type, dp, ap, m, ff, lane, dv);
+    float dv[MaxM];
+    d_warp_dot_dispatch_m<MaxM>(down_type, dp, ap, m, ff, lane, dv);
     if (lane == 0u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; k++) {
-            if (k < m) {
+        for (uint32_t k = 0u; k < MaxM; k++) {
+            if (MaxM == 1u || k < m) {
                 const uint32_t tok = batch_dp->slot_tok[si * 8u + k];
                 atomicAdd(&d_sub_out[size_t(tok) * hidden + r], batch_dp->slot_w[si * 8u + k] * dv[k]);
             }
@@ -9468,23 +9559,55 @@ void launch_moe_gpu_hits_grouped_dp(
             xq = g_x_q8_1;
         }
         dim3 gu_grid(max_slots, ff >> 5);
-        k_moe_grouped_gu_silu_q8_1_dp4a_dp<<<gu_grid, 256, 0, stream>>>(
-            d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
-            xq, g_act_q8_1, hidden, ff);
         dim3 d_grid((hidden + kWarpsPerBlock - 1u) / kWarpsPerBlock, max_slots);
-        k_moe_grouped_down_accum_dp4a_dp<<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
-            d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
-            g_act_q8_1, d_sub_out, hidden, ff);
+        if (B == 1u) {
+            k_moe_grouped_gu_silu_q8_1_dp4a_dp<1><<<gu_grid, 256, 0, stream>>>(
+                d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+                xq, g_act_q8_1, hidden, ff);
+            k_moe_grouped_down_accum_dp4a_dp<1><<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+                d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+                g_act_q8_1, d_sub_out, hidden, ff);
+        } else if (B <= 4u) {
+            k_moe_grouped_gu_silu_q8_1_dp4a_dp<4><<<gu_grid, 256, 0, stream>>>(
+                d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+                xq, g_act_q8_1, hidden, ff);
+            k_moe_grouped_down_accum_dp4a_dp<4><<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+                d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+                g_act_q8_1, d_sub_out, hidden, ff);
+        } else {
+            k_moe_grouped_gu_silu_q8_1_dp4a_dp<8><<<gu_grid, 256, 0, stream>>>(
+                d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+                xq, g_act_q8_1, hidden, ff);
+            k_moe_grouped_down_accum_dp4a_dp<8><<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+                d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+                g_act_q8_1, d_sub_out, hidden, ff);
+        }
         return;
     }
     dim3 gu_grid(max_slots, (ff + kWarpsPerBlock - 1u) / kWarpsPerBlock);
-    k_moe_grouped_gu_silu_dp<<<gu_grid, kWarpsPerBlock * 32, 0, stream>>>(
-        d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
-        d_X, d_act_buf, hidden, ff);
     dim3 d_grid((hidden + kWarpsPerBlock - 1u) / kWarpsPerBlock, max_slots);
-    k_moe_grouped_down_accum_dp<<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
-        d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
-        d_act_buf, d_sub_out, hidden, ff);
+    if (B == 1u) {
+        k_moe_grouped_gu_silu_dp<1><<<gu_grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+            d_X, d_act_buf, hidden, ff);
+        k_moe_grouped_down_accum_dp<1><<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+            d_act_buf, d_sub_out, hidden, ff);
+    } else if (B <= 4u) {
+        k_moe_grouped_gu_silu_dp<4><<<gu_grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+            d_X, d_act_buf, hidden, ff);
+        k_moe_grouped_down_accum_dp<4><<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+            d_act_buf, d_sub_out, hidden, ff);
+    } else {
+        k_moe_grouped_gu_silu_dp<8><<<gu_grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_type, gate_bytes, g_rb, up_type, u_rb,
+            d_X, d_act_buf, hidden, ff);
+        k_moe_grouped_down_accum_dp<8><<<d_grid, kWarpsPerBlock * 32, 0, stream>>>(
+            d_pool, g_grouped_batch_dp, gate_bytes + up_bytes, down_type, d_rb,
+            d_act_buf, d_sub_out, hidden, ff);
+    }
 }
 
 // ---- QSA Direct-Paged Zero-Gather Prefill Kernels + Lazy Scratch ------------

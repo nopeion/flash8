@@ -270,8 +270,9 @@ void launch_moe_gpu_hits_fused(
     uint32_t hidden, uint32_t ff, cudaStream_t stream,
     const void* d_X_q8_1_preq = nullptr);
 
-// Quantize fp32 vector [n] (n % 32 == 0) to Q8_0 directly on GPU (zero host sync!).
+// Quantize fp32 vector [n] (n % 32 == 0) to Q8_0 or Q4_0 directly on GPU (zero host sync!).
 void launch_quantize_q8_0(const float* d_src, void* d_dst, uint32_t n, cudaStream_t stream);
+void launch_quantize_q4_0(const float* d_src, void* d_dst, uint32_t n, cudaStream_t stream);
 
 // Quantize B tokens of K & V directly into zero-copy mapped 256K paged host RAM (zero host sync!).
 void launch_quantize_q8_0_to_paged(const float* d_sp_k, const float* d_sp_v,
