@@ -16,11 +16,15 @@
 
 ## Benchmarks
 
-Model: **`Qwen4-35B-A3B`** (`qwen4exp`, ~31 GB mixed `IQ3_S` / `IQ4_XS` / `Q4_K` GGUF, 40 trunk blocks + `blk.40` native MTP head), **`ctx = 262,144` (256K)**, 100% lossless.
+Models: **`Qwen4-35B-A3B`** (`qwen4exp`, 40 trunk blocks + `blk.40` native MTP head), 100% lossless:
+- **Mix-31G** (~28.8 GiB, mixed `IQ3_S` / `IQ4_XS` / `Q4_K` GGUF)
+- **Mix-33G** (~30.8 GiB, zero 3-bit tensors, all 4-bit/5-bit `IQ4_XS` / `Q4_K` / `Q5_K` GGUF)
 
 ### 1. NVIDIA L4 (24 GB VRAM, `sm_89`, 72W TDP, 53 GB RAM, Linux x64)
 
-Full-VRAM zero-sync CUDA Graph mode (`10,496` preloaded experts in `18,960 MiB` VRAM, `3,603 MiB` free), 256K VRAM-resident Q8_0 KV pages, `B=1024` INT8 Tensor Core prefill, 11.0 GiB 2 MB HugePage Engram, 20 GiB in-RAM multi-agent slot store:
+Full-VRAM zero-sync CUDA Graph mode (`10,496` preloaded experts), `B=1024` INT8 Tensor Core prefill, 11.0 GiB 2 MB HugePage Engram, 20 GiB in-RAM multi-agent slot store:
+
+#### Mix-31G (`ctx=262K`, `18,960 MiB` VRAM, `3,603 MiB` free, up to `~256K` VRAM-resident KV)
 
 | Workload | Raw (`B=1`) | **MTP-2 (`blk.40`)** | **MTP-3 (`blk.40`)** |
 |---|---:|---:|---:|
@@ -30,6 +34,16 @@ Full-VRAM zero-sync CUDA Graph mode (`10,496` preloaded experts in `18,960 MiB` 
 | **244K Decode** (`250,000` filled) | 53.52 tok/s | **86.94 tok/s** | 81.60 tok/s |
 | **Code Edit Decode** (Hybrid N-gram + MTP-2) | - | **118+ tok/s** | - |
 | **Batched Prefill** (`pp=512` / `2048` / `8192`) | **1,286.2 / 1,360.9 / 1,327.6 tok/s** (peak `1,423.8 tok/s`) | - | - |
+
+#### Mix-33G (`Q5_K` + `Q4_K` + `IQ4_XS`, `21,032 - 21,074 MiB` VRAM, `~64K - 68K` VRAM KV + zero-copy pinned spillover)
+
+| Workload | `ctx=128K` Raw / **MTP-2** | `ctx=256K` Raw / **MTP-2** |
+|---|---:|---:|
+| **0K Decode** | 55.20 / **87.40 tok/s** | 55.06 / **76.93 tok/s** |
+| **32K Decode** (`32,768` filled) | 50.62 / **71.90 tok/s** | 50.79 / **73.53 tok/s** |
+| **128K Decode** (`131,072` filled) | 49.16 / **82.95 tok/s** | 48.91 / **82.84 tok/s** |
+| **244K Decode** (`250,000` filled) | - | 48.01 / **76.04 tok/s** |
+| **Batched Prefill** (`pp=512` / `2048` / `8192`) | **1,346.3 / 1,454.5 / 1,412.9 tok/s** | **1,357.2 / 1,442.2 / 1,403.2 tok/s** |
 
 ### 2. RTX 4060 Laptop (8 GB VRAM, `sm_89`, 8C/16T AVX-512 VNNI, 32 GB DDR5, NVMe, Windows x64)
 
@@ -66,7 +80,7 @@ Hybrid GPU/CPU MoE (`7,412 MiB` VRAM used, `776 MiB` free, zero WDDM spill), IQ3
 - **40/40 Chained & Full-VRAM Zero-Sync CUDA Graphs:** Device-pointer metadata (`d_step_pos`, `d_mtp_meta`) captures all 40 trunk layers (including Layer 1 PLE+GDN and 10 multi-stream 256K QSA layers), `blk.40` MTP drafts, `lm_head`, and `0.1 ms` GPU rollback. On 24 GB+ GPUs where all experts fit in VRAM, `launch_moe_gpu_hits_grouped_dp` removes all 42 host syncs per decode cycle.
 - **Ada / Ampere `sm_80+` INT8 Tensor Core (`mma.sync.aligned.m16n8k32`) Prefill:**
   - Dense `Q8_0` SoA GEMMs (`B >= 16`) copy raw `int8` weights directly to shared memory with inline `X` Q8 quantization (1.7x faster than FP16 WMMA).
-  - `IQ3_S` and `IQ4_XS` prefill MoE (`M=16, N=128, K=32`) dequantize directly to `int8` with shared-memory LUTs and zero-sync on-GPU tile building (`launch_moe_gpu_wmma_grouped_dp`), scaling up to single-pass `B=1024` on 15 GB+ GPUs (with automatic FP16 WMMA fallback for `Q4_K` and `sm_75`).
+  - `IQ3_S` and `IQ4_XS` prefill MoE (`M=16, N=128, K=32`) dequantize directly to `int8` with shared-memory LUTs and zero-sync on-GPU tile building (`launch_moe_gpu_wmma_grouped_dp`), scaling up to single-pass `B=1024` on 15 GB+ GPUs (with automatic FP16 WMMA fallback for `Q4_K`, `Q5_K`, and `sm_75`).
   - Batched Layer 1 PLE (`launch_ple_mix_batch`) replaces `2*B` serial kernel launches with 2 launches.
 - **100% GPU-Autonomous 256K QSA Pipeline:**
   - Decode (`B <= 4`): fused Q8_0 `__dp4a` pool scoring, parallel 256-thread histogram Top-K + 4096-slot shared-memory union deduplication, overlapped `copy_stream` gather, and 64-thread Split-K Flash-Decoding.
