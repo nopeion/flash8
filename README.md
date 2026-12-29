@@ -17,12 +17,25 @@
 ## Benchmarks
 
 Models: **`Qwen4-35B-A3B`** (`qwen4exp`, 40 trunk blocks + `blk.40` native MTP head), 100% lossless:
-- **Mix-31G** (~28.8 GiB, mixed `IQ3_S` / `IQ4_XS` / `Q4_K` GGUF)
-- **Mix-33G** (~30.8 GiB, zero 3-bit tensors, all 4-bit/5-bit `IQ4_XS` / `Q4_K` / `Q5_K` GGUF)
+- **Unsloth `UD-IQ4_NL` + `engram-Q8_0`** (official non-abliterated, zero 3-bit tensors, `412` `Q8_0` dense tensors, updated Dec-7 MTP, 20.53 GiB `Q8_0` Engram in 2 MB HugePages)
+- **Unsloth `UD-IQ4_XS` + `engram-IQ4_NL`** (official non-abliterated, zero 3-bit tensors, `~164K` VRAM-resident KV, updated Dec-7 MTP)
+- **Mix-31G / Mix-33G** (abliterated community GGUF builds, `IQ3_S`/`IQ4_XS`/`Q4_K`/`Q5_K`)
 
 ### 1. NVIDIA L4 (24 GB VRAM, `sm_89`, 72W TDP, 53 GB RAM, Linux x64)
 
-Full-VRAM zero-sync CUDA Graph mode (`10,496` preloaded experts), `B=1024` INT8 Tensor Core prefill, 11.0 GiB 2 MB HugePage Engram, 20 GiB in-RAM multi-agent slot store:
+Full-VRAM zero-sync CUDA Graph mode (`10,496` preloaded experts across all 41 layers), `B=1024` INT8 Tensor Core prefill, 2 MB HugePage Engram, 20 GiB in-RAM multi-agent slot store:
+
+#### Official Unsloth `UD-IQ4_NL` (`ctx=262K`, `21,074 MiB` VRAM, `~64K` VRAM KV + zero-copy pinned spillover)
+
+| Workload | `engram-IQ4_NL` (11.0 GiB) Raw / **MTP-2** / **MTP-3** | `engram-Q8_0` (20.5 GiB, 14x lower RMSE) Raw / **MTP-2** / **MTP-3** |
+|---|---:|---:|
+| **0K Decode** (`ctx=262K`) | 54.71 / **95.66** / **96.76 tok/s** | 54.73 / 87.83 / **94.85 tok/s** |
+| **32K Decode** (`32,768` filled) | 50.38 / **84.50** / 78.30 tok/s | 50.56 / 70.10 / **74.08 tok/s** |
+| **128K Decode** (`131,072` filled) | 48.78 / 82.93 / **94.79 tok/s** | 48.76 / 68.05 / **70.99 tok/s** |
+| **244K Decode** (`250,000` filled) | 47.97 / **64.98** / 61.00 tok/s | 47.91 / 68.39 / **75.09 tok/s** |
+| **Batched Prefill** (`pp=512` / `2048` / `8192`) | **1,337.5 / 1,431.0 / 1,387.6 tok/s** | **1,332.7 / 1,425.0 / 1,393.7 tok/s** |
+
+*`UD-IQ4_XS` (`20,042 MiB` VRAM, `~164K` VRAM KV) reaches `56.58 / 84.35 tok/s` (0K), `50.56 / 84.15 tok/s` (128K), and `1,093.7 / 1,148.6 / 1,114.4 tok/s` prefill (`pp=512/2048/8192`).*
 
 #### Mix-31G (`ctx=262K`, `18,960 MiB` VRAM, `3,603 MiB` free, up to `~256K` VRAM-resident KV)
 
@@ -104,7 +117,7 @@ Hybrid GPU/CPU MoE (`7,412 MiB` VRAM used, `776 MiB` free, zero WDDM spill), IQ3
 - **CPU:** x86-64 CPU (AVX-512 VNNI recommended for 8 GB hybrid mode; AVX2 fallback supported via `-DF8_AVX512=OFF` on MSVC or `-march=native` on Linux)
 - **RAM / Storage:** 32 GB+ RAM (or 53 GB High-RAM for HugePage Engram + in-RAM session slots) and NVMe SSD
 - **Build Tools:** CMake + Ninja + C++20 compiler (Visual Studio 2022+ on Windows, GCC 11+ / Clang on Linux)
-- **Model:** A `Qwen4-35B-A3B` (`qwen4exp`) GGUF file (with native `blk.40` MTP block recommended)
+- **Model:** A `Qwen4-35B-A3B` (`qwen4exp`) single or multi-shard split GGUF file (with native `blk.40` MTP block recommended; optional external `--ple` Engram table supported)
 
 ---
 
@@ -166,6 +179,7 @@ Linux (24 GB+ GPU with High-RAM):
 - `--session-dir <path>`: Session snapshot fallback directory (auto `/dev/shm` on Linux)
 - `--moe-profile <path>` / `--no-moe-profile`: Persistent warm MoE cache profile for fast restarts
 - `--api-key <secret>`: Require `Authorization: Bearer <secret>` on `/v1/*` (also reads `F8_API_KEY` env var)
+- `--ple <path>`: External PLE/Engram GGUF table override (also reads `F8_PLE_PATH` env var; supports Unsloth split GGUFs `-00001-of-00002.gguf` and higher-precision `engram-Q8_0.gguf_file` tables)
 - `--no-think`: Disable `<think>` reasoning prefix by default (toggleable per request via `reasoning_effort` or `enable_thinking`)
 - `--alias <name>`: Model ID exposed on `/v1/models` (default `qwen4-35b-a3b`)
 
