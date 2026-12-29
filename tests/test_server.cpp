@@ -4,6 +4,7 @@
 #include "format/json.hpp"
 #include "format/tokenizer.hpp"
 #include "server/chat_template.hpp"
+#include "server/slot_cache.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -362,6 +363,84 @@ static void test_parse_reply_and_coercion() {
     CHECK_EQ(pr_eof.tool_calls.size(), size_t(1), "eof-terminated tool call parsed");
 }
 
+static void test_ram_slot_lru_eviction() {
+    std::vector<SavedSlot> slots(4);
+    slots[0].mem_blob.assign(400, 1);
+    slots[0].tokens = {1, 2, 3};
+    slots[0].last_used = 10;  // oldest
+
+    slots[1].mem_blob.assign(400, 2);
+    slots[1].tokens = {4, 5, 6};
+    slots[1].last_used = 30;  // newest
+
+    slots[2].mem_blob.assign(400, 3);
+    slots[2].tokens = {7, 8, 9};
+    slots[2].last_used = 20;  // second oldest
+
+    // slot 3 is empty/unallocated
+    size_t used = 1200;
+    const size_t budget = 1500;
+    CHECK_EQ(count_active_chat_slots(slots), size_t(3), "initial active slots");
+    CHECK_EQ(find_empty_chat_slot(slots), size_t(3), "empty slot reused first");
+
+    // Saving 700 bytes into slot 3 must evict slot 0 (oldest, 400B -> used=800 <= 1500-700)
+    std::vector<size_t> evicted;
+    bool ok = evict_lru_ram_for_budget(
+        slots, used, budget, 700, &slots[3], /*protected_idx=*/size_t(-1),
+        [&](size_t vi, SavedSlot&, size_t, size_t) { evicted.push_back(vi); });
+    CHECK(ok, "single LRU eviction frees enough RAM");
+    CHECK_EQ(evicted.size(), size_t(1), "evicted exactly 1 slot");
+    CHECK_EQ(evicted[0], size_t(0), "evicted oldest slot #0");
+    CHECK_EQ(used, size_t(800), "used bytes updated after eviction");
+    CHECK(slots[0].mem_blob.empty() && slots[0].tokens.empty() && slots[0].last_used == 0,
+          "evicted slot cleared");
+    CHECK_EQ(count_active_chat_slots(slots), size_t(2), "active slot count dropped to 2");
+    CHECK_EQ(find_empty_chat_slot(slots), size_t(0), "evicted slot #0 immediately reusable");
+
+    // Protect slot 2 (400B) and request 1200 bytes (400 + 1200 > 1500):
+    // must fail cleanly WITHOUT needlessly evicting slot 1!
+    evicted.clear();
+    ok = evict_lru_ram_for_budget(
+        slots, used, budget, 1200, &slots[3], /*protected_idx=*/2,
+        [&](size_t vi, SavedSlot&, size_t, size_t) { evicted.push_back(vi); });
+    CHECK(!ok, "cannot fit 1200B when protected slot holds 400B");
+    CHECK_EQ(evicted.size(), size_t(0), "no pointless eviction when fit is impossible");
+    CHECK(!slots[1].mem_blob.empty() && !slots[2].mem_blob.empty(), "both slots spared on impossible fit");
+    CHECK_EQ(used, size_t(800), "used bytes unchanged on impossible fit");
+
+    // Protect slot 2 (oldest remaining, 400B) and request 1100 bytes (400 + 1100 <= 1500):
+    // must spare protected slot #2 and evict slot #1 cleanly!
+    evicted.clear();
+    ok = evict_lru_ram_for_budget(
+        slots, used, budget, 1100, &slots[3], /*protected_idx=*/2,
+        [&](size_t vi, SavedSlot&, size_t, size_t) { evicted.push_back(vi); });
+    CHECK(ok, "fits 1100B after evicting non-protected slot #1");
+    CHECK_EQ(evicted.size(), size_t(1), "evicted only non-protected slot #1");
+    CHECK_EQ(evicted[0], size_t(1), "protected slot #2 spared");
+    CHECK(!slots[2].mem_blob.empty() && slots[2].tokens.size() == 3, "protected slot intact");
+    CHECK_EQ(used, size_t(400), "remaining used bytes equals protected slot #2");
+
+    // Unprotect slot 2 and request 1500 bytes -> evicts slot 2 cleanly
+    evicted.clear();
+    ok = evict_lru_ram_for_budget(
+        slots, used, budget, 1500, &slots[3], size_t(-1),
+        [&](size_t vi, SavedSlot&, size_t, size_t) { evicted.push_back(vi); });
+    CHECK(ok && used == 0 && evicted.size() == 1 && evicted[0] == 2,
+          "unprotected slot #2 evicted cleanly to fit full budget");
+    CHECK_EQ(count_active_chat_slots(slots), size_t(0), "all evicted slots inactive");
+
+    // Oversized single session > budget returns false without evicting anything
+    slots[1].mem_blob.assign(500, 9);
+    slots[1].tokens = {10};
+    slots[1].last_used = 5;
+    used = 500;
+    ok = evict_lru_ram_for_budget(
+        slots, used, budget, 1600, &slots[3], size_t(-1),
+        [&](size_t, SavedSlot&, size_t, size_t) { failures++; });
+    CHECK(!ok && used == 500 && !slots[1].mem_blob.empty(),
+          "oversized session fails cleanly without pointless eviction");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("test_json_parse...\n");
@@ -370,6 +449,8 @@ int main() {
     test_chat_template_and_anti_injection();
     printf("test_parse_reply_and_coercion...\n");
     test_parse_reply_and_coercion();
+    printf("test_ram_slot_lru_eviction...\n");
+    test_ram_slot_lru_eviction();
     if (failures == 0) printf("server test: OK\n");
     else printf("server test: %d FAILURES\n", failures);
     return failures ? 1 : 0;

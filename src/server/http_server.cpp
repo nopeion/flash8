@@ -23,6 +23,7 @@
 #include "format/json.hpp"
 #include "server/chat_template.hpp"
 #include "server/sampler.hpp"
+#include "server/slot_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -264,13 +265,6 @@ int64_t unix_now() {
     return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
 }
 
-struct SavedSlot {
-    std::string path;
-    std::vector<uint8_t> mem_blob;
-    std::vector<int32_t> tokens;
-    uint64_t last_used = 0;
-};
-
 size_t detect_auto_ram_slot_budget_bytes() {
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
@@ -427,14 +421,15 @@ struct ServerRuntime {
         std::lock_guard<std::mutex> lk(queue_mtx);
         health.moe_hit_rate = est.hit_rate();
         health.mtp_accept_rate = est.mtp_accept_rate();
-        health.cached_slots = chat_slots.size();
+        health.cached_slots = count_active_chat_slots(chat_slots);
         health.sys_cache_tokens = sys_slot.tokens.size();
         health.learned_cache_tokens = learned_slot.tokens.size();
         health.ram_cache_mib = ram_slot_used_bytes / (1024u * 1024u);
     }
 
     bool save_slot(SavedSlot& slot, const Qwen4CudaEngine& engine,
-                   const char* kind_label, int slot_idx_or_neg1) {
+                   const char* kind_label, int slot_idx_or_neg1,
+                   size_t protected_idx = size_t(-1)) {
         const size_t old_bytes = slot.mem_blob.size();
         if (old_bytes > 0) {
             ram_slot_used_bytes = (ram_slot_used_bytes >= old_bytes)
@@ -443,9 +438,21 @@ struct ServerRuntime {
         }
 
         const size_t est = engine.estimate_full_session_bytes();
-        const bool fits_ram = (ram_slot_budget_bytes > 0 && est > 0 &&
-                               est <= ram_slot_budget_bytes &&
-                               ram_slot_used_bytes <= ram_slot_budget_bytes - est);
+        // Proactively evict least-recently-used abandoned chat slots from RAM
+        // when the RAM slot budget is full, even before max_chat_slots is reached.
+        const bool fits_ram = evict_lru_ram_for_budget(
+            chat_slots, ram_slot_used_bytes, ram_slot_budget_bytes, est,
+            &slot, protected_idx,
+            [](size_t vi, SavedSlot& victim, size_t freed_tokens, size_t freed_bytes) {
+                if (!victim.path.empty()) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(victim.path, rm_ec);
+                }
+                const double freed_mib = double(freed_bytes) / (1024.0 * 1024.0);
+                printf("[cache] evicted LRU chat slot #%zu (%zu tokens, %.1f MiB) for RAM budget\n",
+                       vi, freed_tokens, freed_mib);
+                fflush(stdout);
+            });
         Timer t_sv;
         if (fits_ram && engine.save_full_session_mem(slot.mem_blob)) {
             ram_slot_used_bytes += slot.mem_blob.size();
@@ -894,11 +901,13 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                             size_t target_idx = rt.chat_slots.size();
                             // Prefer updating an existing slot of the same chat without clobbering
                             // an earlier 8K+ checkpoint while free slots remain.
+                            const size_t active_slots = count_active_chat_slots(rt.chat_slots);
                             size_t best_same_len = 0;
                             for (size_t si = 0; si < rt.chat_slots.size(); si++) {
                                 if (si == protected_idx) continue;
+                                if (rt.chat_slots[si].tokens.empty()) continue;
                                 if (is_exact_prefix(rt.chat_slots[si].tokens, rt.prefix_snap.tokens) &&
-                                    (rt.chat_slots.size() >= rt.max_chat_slots ||
+                                    (active_slots >= rt.max_chat_slots ||
                                      rt.chat_slots[si].tokens.size() + ServerRuntime::kCheckpointStepTokens >
                                          rt.prefix_snap.tokens.size())) {
                                     if (rt.chat_slots[si].tokens.size() >= best_same_len) {
@@ -909,28 +918,25 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                             }
                             bool can_save = true;
                             if (target_idx == rt.chat_slots.size()) {
-                                if (rt.chat_slots.size() < rt.max_chat_slots) {
+                                const size_t empty_idx = find_empty_chat_slot(rt.chat_slots, protected_idx);
+                                if (empty_idx != size_t(-1)) {
+                                    target_idx = empty_idx;
+                                } else if (rt.chat_slots.size() < rt.max_chat_slots) {
                                     SavedSlot ns;
                                     ns.path = (g_session_dir / (g_session_prefix + "slot_" +
                                                                 std::to_string(rt.chat_slots.size()) + ".bin")).string();
                                     rt.chat_slots.push_back(std::move(ns));
                                 } else {
-                                    target_idx = (protected_idx == 0) ? 1 : 0;
-                                    if (target_idx >= rt.chat_slots.size()) {
+                                    target_idx = pick_lru_chat_slot(rt.chat_slots, protected_idx);
+                                    if (target_idx == size_t(-1)) {
                                         can_save = false;
-                                    } else {
-                                        for (size_t si = 0; si < rt.chat_slots.size(); si++) {
-                                            if (si == protected_idx) continue;
-                                            if (rt.chat_slots[si].last_used < rt.chat_slots[target_idx].last_used) {
-                                                target_idx = si;
-                                            }
-                                        }
                                     }
                                 }
                             }
                             if (can_save) {
                                 engine.restore_snapshot(rt.prefix_snap);
-                                if (rt.save_slot(rt.chat_slots[target_idx], engine, "chat slot", int(target_idx))) {
+                                if (rt.save_slot(rt.chat_slots[target_idx], engine, "chat slot",
+                                                 int(target_idx), protected_idx)) {
                                     rt.chat_slots[target_idx].tokens = rt.prefix_snap.tokens;
                                     rt.chat_slots[target_idx].last_used = ++rt.lru_clock;
                                 }
@@ -1042,19 +1048,22 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     }
                     if (base_ids.size() >= 24) {
                         rt.prefix_snap = engine.save_snapshot();
-                        // Save RAM-only mid-chat prefix checkpoints every 8K tokens while free slots remain.
+                        // Save RAM-only mid-chat prefix checkpoints every 8K tokens while free slots and RAM remain.
                         if (!client_aborted && rt.ram_slot_budget_bytes > 0 &&
                             rt.prefix_snap.pos >= ServerRuntime::kCheckpointStepTokens &&
-                            rt.chat_slots.size() < rt.max_chat_slots) {
+                            count_active_chat_slots(rt.chat_slots) < rt.max_chat_slots) {
                             size_t best_saved_prefix = 0;
-                            if (is_exact_prefix(rt.sys_slot.tokens, rt.prefix_snap.tokens)) {
+                            if (!rt.sys_slot.tokens.empty() &&
+                                is_exact_prefix(rt.sys_slot.tokens, rt.prefix_snap.tokens)) {
                                 best_saved_prefix = std::max(best_saved_prefix, rt.sys_slot.tokens.size());
                             }
-                            if (is_exact_prefix(rt.learned_slot.tokens, rt.prefix_snap.tokens)) {
+                            if (!rt.learned_slot.tokens.empty() &&
+                                is_exact_prefix(rt.learned_slot.tokens, rt.prefix_snap.tokens)) {
                                 best_saved_prefix = std::max(best_saved_prefix, rt.learned_slot.tokens.size());
                             }
                             for (const auto& cs : rt.chat_slots) {
-                                if (is_exact_prefix(cs.tokens, rt.prefix_snap.tokens)) {
+                                if (!cs.tokens.empty() &&
+                                    is_exact_prefix(cs.tokens, rt.prefix_snap.tokens)) {
                                     best_saved_prefix = std::max(best_saved_prefix, cs.tokens.size());
                                 }
                             }
@@ -1062,17 +1071,21 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                                 const size_t est = engine.estimate_full_session_bytes();
                                 if (est > 0 && est <= rt.ram_slot_budget_bytes &&
                                     rt.ram_slot_used_bytes <= rt.ram_slot_budget_bytes - est) {
-                                    SavedSlot ns;
-                                    ns.path = (g_session_dir / (g_session_prefix + "slot_" +
-                                                                std::to_string(rt.chat_slots.size()) + ".bin")).string();
-                                    Timer t_ck;
-                                    if (engine.save_full_session_mem(ns.mem_blob)) {
-                                        const size_t idx = rt.chat_slots.size();
-                                        const double mib = double(ns.mem_blob.size()) / (1024.0 * 1024.0);
-                                        rt.ram_slot_used_bytes += ns.mem_blob.size();
-                                        ns.tokens = rt.prefix_snap.tokens;
-                                        ns.last_used = ++rt.lru_clock;
+                                    const size_t empty_idx = find_empty_chat_slot(rt.chat_slots);
+                                    size_t idx = empty_idx;
+                                    if (idx == size_t(-1)) {
+                                        SavedSlot ns;
+                                        idx = rt.chat_slots.size();
+                                        ns.path = (g_session_dir / (g_session_prefix + "slot_" +
+                                                                    std::to_string(idx) + ".bin")).string();
                                         rt.chat_slots.push_back(std::move(ns));
+                                    }
+                                    Timer t_ck;
+                                    if (engine.save_full_session_mem(rt.chat_slots[idx].mem_blob)) {
+                                        const double mib = double(rt.chat_slots[idx].mem_blob.size()) / (1024.0 * 1024.0);
+                                        rt.ram_slot_used_bytes += rt.chat_slots[idx].mem_blob.size();
+                                        rt.chat_slots[idx].tokens = rt.prefix_snap.tokens;
+                                        rt.chat_slots[idx].last_used = ++rt.lru_clock;
                                         printf("[cache] saved mid-chat RAM checkpoint #%zu (%u tokens, %.1f MiB) in %.0fms\n",
                                                idx, rt.prefix_snap.pos, mib, t_ck.ms());
                                         fflush(stdout);
