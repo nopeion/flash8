@@ -378,6 +378,7 @@ struct HealthSnapshot {
 
 struct ServerRuntime {
     static constexpr size_t kMinSlotTokens = 256;
+    static constexpr size_t kCheckpointStepTokens = 8192;
     static constexpr int kMaxActiveConns = 64;
 
     // Immutable after startup (safe to read lock-free from any thread).
@@ -582,13 +583,40 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
         return;
     }
 
-    if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/completion")) {
+    if (req.method == "POST" &&
+        (req.path == "/v1/chat/completions" || req.path == "/v1/completions" || req.path == "/completion")) {
         bool sent_sse_hdr = false;
         try {
-            // ---- Parallel phase: JSON parse, chat template, and BPE encode (no GPU lock!) ----
+            // Parallel phase: JSON parse, chat template, and BPE encode (no GPU lock).
             auto body = json::parse(req.body);
             const bool is_chat = (req.path == "/v1/chat/completions");
-            const bool stream_out = is_chat && body.find("stream") && body.find("stream")->b;
+            const bool is_openai_cmpl = (req.path == "/v1/completions");
+            const auto* stream_v = body.find("stream");
+            const bool stream_out = (is_chat || is_openai_cmpl) && stream_v &&
+                                    stream_v->kind == json::Value::Kind::Bool && stream_v->b;
+
+            bool include_usage = true;
+            if (const auto* so = body.find("stream_options"); so && so->kind == json::Value::Kind::Object) {
+                if (const auto* iu = so->find("include_usage"); iu && iu->kind == json::Value::Kind::Bool) {
+                    include_usage = iu->b;
+                }
+            }
+
+            bool disable_tools = false;
+            std::string forced_tool_name;
+            if (is_chat) {
+                if (const auto* tc = body.find("tool_choice")) {
+                    if (tc->kind == json::Value::Kind::String && tc->s == "none") {
+                        disable_tools = true;
+                    } else if (tc->kind == json::Value::Kind::Object) {
+                        if (const auto* fn = tc->find("function"); fn && fn->kind == json::Value::Kind::Object) {
+                            if (const auto* nm = fn->find("name"); nm && nm->kind == json::Value::Kind::String && !nm->s.empty()) {
+                                forced_tool_name = nm->s;
+                            }
+                        }
+                    }
+                }
+            }
 
             auto is_num = [](const json::Value* v) {
                 return v && (v->kind == json::Value::Kind::Int || v->kind == json::Value::Kind::Double);
@@ -624,8 +652,8 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 has_max_tokens = true;
             }
 
-            const std::string effort = resolve_qwen4_effort(body, cfg.enable_thinking);
-            const bool thinking = (effort != "off");
+            const std::string effort = is_chat ? resolve_qwen4_effort(body, cfg.enable_thinking) : "off";
+            const bool thinking = is_chat && (effort != "off");
             bool preserve_thinking = true;
             if (const auto* pt = body.find("preserve_thinking"); pt && pt->kind == json::Value::Kind::Bool) {
                 preserve_thinking = pt->b;
@@ -654,6 +682,36 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 }
             }
 
+            // Apply tool_choice filtering only when needed to avoid copying body on the common path.
+            json::Value modified_body;
+            const json::Value* chat_body = &body;
+            const json::Value* active_tools = body.find("tools");
+            if (is_chat && disable_tools) {
+                modified_body = body;
+                modified_body.obj.erase("tools");
+                chat_body = &modified_body;
+                active_tools = nullptr;
+            } else if (is_chat && !forced_tool_name.empty() && active_tools &&
+                       active_tools->kind == json::Value::Kind::Array) {
+                json::Value filtered;
+                filtered.kind = json::Value::Kind::Array;
+                for (const auto& t : active_tools->arr) {
+                    if (t.kind != json::Value::Kind::Object) continue;
+                    const json::Value* fn = t.find("function");
+                    if (!fn || fn->kind != json::Value::Kind::Object) fn = &t;
+                    const auto* nm = fn->find("name");
+                    if (nm && nm->kind == json::Value::Kind::String && nm->s == forced_tool_name) {
+                        filtered.arr.push_back(t);
+                    }
+                }
+                if (!filtered.arr.empty()) {
+                    modified_body = body;
+                    modified_body.obj["tools"] = std::move(filtered);
+                    chat_body = &modified_body;
+                    active_tools = modified_body.find("tools");
+                }
+            }
+
             // Pre-tokenize outside the FIFO inference lock using Qwen4's segmented
             // anti-injection encoder (control delimiters allow_special=true, all user/
             // code/tool/reasoning/schema payloads allow_special=false, zero double-encode).
@@ -665,7 +723,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             std::vector<int32_t> prompt_ids;
 
             if (is_chat) {
-                EncodedChatPrompt enc = encode_qwen4_chat(model.tokenizer, body, effort, preserve_thinking);
+                EncodedChatPrompt enc = encode_qwen4_chat(model.tokenizer, *chat_body, effort, preserve_thinking);
                 prompt_ids = enc.base_ids;
                 prompt_ids.insert(prompt_ids.end(), enc.tail_ids.begin(), enc.tail_ids.end());
                 if (reuse_prefix && !enc.base_ids.empty() && !enc.tail_ids.empty()) {
@@ -678,7 +736,15 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     learned_target_ids = std::move(enc.learned_target_ids);
                 }
             } else {
-                const std::string prompt = body.find("prompt") ? body.find("prompt")->s : "";
+                std::string prompt;
+                if (const auto* pv = body.find("prompt")) {
+                    if (pv->kind == json::Value::Kind::String) {
+                        prompt = pv->s;
+                    } else if (is_openai_cmpl && pv->kind == json::Value::Kind::Array && !pv->arr.empty() &&
+                               pv->arr[0].kind == json::Value::Kind::String) {
+                        prompt = pv->arr[0].s;
+                    }
+                }
                 prompt_ids = model.tokenizer.encode(prompt, true);
             }
             if (prompt_ids.empty()) prompt_ids.push_back(model.tokenizer.eos_id);
@@ -826,12 +892,19 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                             const size_t protected_idx = (best_kind == SrcKind::ChatSlot)
                                 ? best_slot_idx : size_t(-1);
                             size_t target_idx = rt.chat_slots.size();
-                            // Prefer updating an existing slot of the same chat (NEVER overwrite protected_idx!)
+                            // Prefer updating an existing slot of the same chat without clobbering
+                            // an earlier 8K+ checkpoint while free slots remain.
+                            size_t best_same_len = 0;
                             for (size_t si = 0; si < rt.chat_slots.size(); si++) {
                                 if (si == protected_idx) continue;
-                                if (is_exact_prefix(rt.chat_slots[si].tokens, rt.prefix_snap.tokens)) {
-                                    target_idx = si;
-                                    break;
+                                if (is_exact_prefix(rt.chat_slots[si].tokens, rt.prefix_snap.tokens) &&
+                                    (rt.chat_slots.size() >= rt.max_chat_slots ||
+                                     rt.chat_slots[si].tokens.size() + ServerRuntime::kCheckpointStepTokens >
+                                         rt.prefix_snap.tokens.size())) {
+                                    if (rt.chat_slots[si].tokens.size() >= best_same_len) {
+                                        best_same_len = rt.chat_slots[si].tokens.size();
+                                        target_idx = si;
+                                    }
                                 }
                             }
                             bool can_save = true;
@@ -969,6 +1042,44 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     }
                     if (base_ids.size() >= 24) {
                         rt.prefix_snap = engine.save_snapshot();
+                        // Save RAM-only mid-chat prefix checkpoints every 8K tokens while free slots remain.
+                        if (!client_aborted && rt.ram_slot_budget_bytes > 0 &&
+                            rt.prefix_snap.pos >= ServerRuntime::kCheckpointStepTokens &&
+                            rt.chat_slots.size() < rt.max_chat_slots) {
+                            size_t best_saved_prefix = 0;
+                            if (is_exact_prefix(rt.sys_slot.tokens, rt.prefix_snap.tokens)) {
+                                best_saved_prefix = std::max(best_saved_prefix, rt.sys_slot.tokens.size());
+                            }
+                            if (is_exact_prefix(rt.learned_slot.tokens, rt.prefix_snap.tokens)) {
+                                best_saved_prefix = std::max(best_saved_prefix, rt.learned_slot.tokens.size());
+                            }
+                            for (const auto& cs : rt.chat_slots) {
+                                if (is_exact_prefix(cs.tokens, rt.prefix_snap.tokens)) {
+                                    best_saved_prefix = std::max(best_saved_prefix, cs.tokens.size());
+                                }
+                            }
+                            if (rt.prefix_snap.pos >= best_saved_prefix + ServerRuntime::kCheckpointStepTokens) {
+                                const size_t est = engine.estimate_full_session_bytes();
+                                if (est > 0 && est <= rt.ram_slot_budget_bytes &&
+                                    rt.ram_slot_used_bytes <= rt.ram_slot_budget_bytes - est) {
+                                    SavedSlot ns;
+                                    ns.path = (g_session_dir / (g_session_prefix + "slot_" +
+                                                                std::to_string(rt.chat_slots.size()) + ".bin")).string();
+                                    Timer t_ck;
+                                    if (engine.save_full_session_mem(ns.mem_blob)) {
+                                        const size_t idx = rt.chat_slots.size();
+                                        const double mib = double(ns.mem_blob.size()) / (1024.0 * 1024.0);
+                                        rt.ram_slot_used_bytes += ns.mem_blob.size();
+                                        ns.tokens = rt.prefix_snap.tokens;
+                                        ns.last_used = ++rt.lru_clock;
+                                        rt.chat_slots.push_back(std::move(ns));
+                                        printf("[cache] saved mid-chat RAM checkpoint #%zu (%u tokens, %.1f MiB) in %.0fms\n",
+                                               idx, rt.prefix_snap.pos, mib, t_ck.ms());
+                                        fflush(stdout);
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (is_client_disconnected(cli)) client_aborted = true;
                 }
@@ -1006,7 +1117,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             if (!greedy_fast) tok = rt.sampler.sample(rt.logits.data(), model.cfg.vocab, sp);
             const double pp_ms = t_pp.ms();
 
-            const std::string cid = "chatcmpl-f8-" + std::to_string(cur_req_id);
+            const std::string cid = (is_openai_cmpl ? "cmpl-f8-" : "chatcmpl-f8-") + std::to_string(cur_req_id);
             const int64_t created = unix_now();
             const int32_t eos_id = model.tokenizer.eos_id;
             const int32_t eot_id = 248044;              // <|endoftext|>
@@ -1023,7 +1134,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             const size_t reserve_toks = (max_tokens > 0) ? size_t(std::min(max_tokens, 2048)) : 0u;
             gen_ids.reserve(reserve_toks);
             std::unordered_map<int32_t, uint32_t> seen;
-            bool in_think = is_chat && (effort != "off");
+            bool in_think = is_chat && thinking;
             bool in_tool_call = false;
             bool hit_eos_or_stop = false;
             std::string full_gen;
@@ -1034,16 +1145,26 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             if (stream_out) {
                 sse_buf.reserve(512);
                 sse_prefix.reserve(192);
-                sse_prefix += "data: {\"id\":\"";
-                sse_prefix += cid;
-                sse_prefix += "\",\"object\":\"chat.completion.chunk\",\"created\":";
-                sse_prefix += std::to_string(created);
-                sse_prefix += ",\"model\":\"";
-                sse_prefix += json_escape(cfg.model_alias);
-                sse_prefix += "\",\"choices\":[{\"index\":0,\"delta\":{";
+                if (is_chat) {
+                    sse_prefix += "data: {\"id\":\"";
+                    sse_prefix += cid;
+                    sse_prefix += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+                    sse_prefix += std::to_string(created);
+                    sse_prefix += ",\"model\":\"";
+                    sse_prefix += json_escape(cfg.model_alias);
+                    sse_prefix += "\",\"choices\":[{\"index\":0,\"delta\":{";
+                } else {
+                    sse_prefix += "data: {\"id\":\"";
+                    sse_prefix += cid;
+                    sse_prefix += "\",\"object\":\"text_completion\",\"created\":";
+                    sse_prefix += std::to_string(created);
+                    sse_prefix += ",\"model\":\"";
+                    sse_prefix += json_escape(cfg.model_alias);
+                    sse_prefix += "\",\"choices\":[{\"text\":\"";
+                }
             }
             bool client_alive = true;
-            if (stream_out) {
+            if (stream_out && is_chat) {
                 sse_buf.clear();
                 sse_buf += sse_prefix;
                 sse_buf += "\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
@@ -1058,7 +1179,9 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 if (ok_len == 0) return true;
                 sse_buf.clear();
                 sse_buf += sse_prefix;
-                sse_buf += in_think ? "\"reasoning_content\":\"" : "\"content\":\"";
+                if (is_chat) {
+                    sse_buf += in_think ? "\"reasoning_content\":\"" : "\"content\":\"";
+                }
                 if (ok_len == utf8_pending.size()) {
                     sse_buf += json_escape(utf8_pending);
                     utf8_pending.clear();
@@ -1066,7 +1189,11 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     sse_buf += json_escape(utf8_pending.substr(0, ok_len));
                     utf8_pending.erase(0, ok_len);
                 }
-                sse_buf += "\"},\"finish_reason\":null}]}\n\n";
+                if (is_chat) {
+                    sse_buf += "\"},\"finish_reason\":null}]}\n\n";
+                } else {
+                    sse_buf += "\",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}\n\n";
+                }
                 if (!send_str(cli, sse_buf)) {
                     client_alive = false;
                     client_aborted = true;
@@ -1100,13 +1227,18 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 }
 
                 if (stream_out && client_alive) {
-                    if (tk == think_end_id && in_think) {
+                    if (is_openai_cmpl) {
+                        if (!piece.empty()) {
+                            utf8_pending += piece;
+                            if (!flush_utf8_sse()) return false;
+                        }
+                    } else if (tk == think_end_id && in_think) {
                         if (!flush_utf8_sse()) return false;
                         utf8_pending.clear();
                         in_think = false;
-                    } else if (in_tool_call) {
+                    } else if (!disable_tools && in_tool_call) {
                         // buffer tool_calls until end of generation
-                    } else {
+                    } else if (!disable_tools) {
                         const size_t tc_p = (tk == tool_call_start_id) ? 0 : piece.find("<tool_call>");
                         if (tk == tool_call_start_id || tc_p != std::string::npos) {
                             if (tc_p != std::string::npos && tc_p > 0) {
@@ -1119,6 +1251,9 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                             utf8_pending += piece;
                             if (!flush_utf8_sse()) return false;
                         }
+                    } else if (!piece.empty()) {
+                        utf8_pending += piece;
+                        if (!flush_utf8_sse()) return false;
                     }
                 }
                 return true;
@@ -1190,14 +1325,32 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             fflush(stdout);
 
             if (client_alive && !client_aborted) {
+                const bool hit_length = !hit_eos_or_stop &&
+                                        (int(gen_ids.size()) >= max_tokens || engine.pos() >= engine.max_ctx() - 1);
                 if (is_chat) {
-                    ParsedReply parsed = parse_qwen4_reply(full_gen, thinking, body.find("tools"));
+                    ParsedReply parsed;
+                    if (disable_tools) {
+                        std::string txt = full_gen;
+                        if (thinking) {
+                            const size_t end_th = txt.find("</think>");
+                            if (end_th != std::string::npos) {
+                                parsed.reasoning = txt.substr(0, end_th);
+                                txt = txt.substr(end_th + 8);
+                                while (!txt.empty() && (txt[0] == '\n' || txt[0] == '\r')) txt.erase(txt.begin());
+                                parsed.content = std::move(txt);
+                            } else {
+                                parsed.reasoning = std::move(txt);
+                            }
+                        } else {
+                            parsed.content = std::move(txt);
+                        }
+                    } else {
+                        parsed = parse_qwen4_reply(full_gen, thinking, active_tools);
+                    }
                     for (size_t i = 0; i < parsed.tool_calls.size(); i++) {
                         parsed.tool_calls[i].id = "call_" + std::to_string(created) + "_" +
                                                   std::to_string(cur_req_id) + "_" + std::to_string(i + 1);
                     }
-                    const bool hit_length = !hit_eos_or_stop &&
-                                            (int(gen_ids.size()) >= max_tokens || engine.pos() >= engine.max_ctx() - 1);
                     const char* finish_reason = !parsed.tool_calls.empty() ? "tool_calls"
                                                                            : (hit_length ? "length" : "stop");
                     if (stream_out) {
@@ -1226,11 +1379,16 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                         fin << "data: {\"id\":\"" << cid << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                             << created << ",\"model\":\"" << json_escape(cfg.model_alias)
                             << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish_reason
-                            << "\"}],\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
-                            << ",\"completion_tokens\":" << gen_ids.size()
-                            << ",\"total_tokens\":" << (prompt_ids.size() + gen_ids.size())
-                            << ",\"prompt_tokens_details\":{\"cached_tokens\":" << reused_tokens << "}}}\n\n"
-                            << "data: [DONE]\n\n";
+                            << "\"}]}\n\n";
+                        if (include_usage) {
+                            fin << "data: {\"id\":\"" << cid << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                                << created << ",\"model\":\"" << json_escape(cfg.model_alias)
+                                << "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+                                << ",\"completion_tokens\":" << gen_ids.size()
+                                << ",\"total_tokens\":" << (prompt_ids.size() + gen_ids.size())
+                                << ",\"prompt_tokens_details\":{\"cached_tokens\":" << reused_tokens << "}}}\n\n";
+                        }
+                        fin << "data: [DONE]\n\n";
                         send_str(cli, fin.str());
                     } else {
                         std::ostringstream resp;
@@ -1261,6 +1419,36 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                              << ",\"prompt_per_second\":" << pp_tps
                              << ",\"predicted_n\":" << gen_ids.size()
                              << ",\"predicted_per_second\":" << tg_tps << "}}";
+                        send_json(cli, 200, "OK", resp.str());
+                    }
+                } else if (is_openai_cmpl) {
+                    const char* finish_reason = hit_length ? "length" : "stop";
+                    if (stream_out) {
+                        std::ostringstream fin;
+                        fin << "data: {\"id\":\"" << cid << "\",\"object\":\"text_completion\",\"created\":"
+                            << created << ",\"model\":\"" << json_escape(cfg.model_alias)
+                            << "\",\"choices\":[{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":\""
+                            << finish_reason << "\"}]}\n\n";
+                        if (include_usage) {
+                            fin << "data: {\"id\":\"" << cid << "\",\"object\":\"text_completion\",\"created\":"
+                                << created << ",\"model\":\"" << json_escape(cfg.model_alias)
+                                << "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+                                << ",\"completion_tokens\":" << gen_ids.size()
+                                << ",\"total_tokens\":" << (prompt_ids.size() + gen_ids.size())
+                                << ",\"prompt_tokens_details\":{\"cached_tokens\":" << reused_tokens << "}}}\n\n";
+                        }
+                        fin << "data: [DONE]\n\n";
+                        send_str(cli, fin.str());
+                    } else {
+                        std::ostringstream resp;
+                        resp << "{\"id\":\"" << cid << "\",\"object\":\"text_completion\",\"created\":" << created
+                             << ",\"model\":\"" << json_escape(cfg.model_alias)
+                             << "\",\"choices\":[{\"text\":\"" << json_escape(full_gen)
+                             << "\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"" << finish_reason << "\"}],"
+                             << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+                             << ",\"completion_tokens\":" << gen_ids.size()
+                             << ",\"total_tokens\":" << (prompt_ids.size() + gen_ids.size())
+                             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << reused_tokens << "}}}";
                         send_json(cli, 200, "OK", resp.str());
                     }
                 } else {

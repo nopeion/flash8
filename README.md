@@ -1,108 +1,102 @@
 <p align="center">
-  <img src="assets/banner.png" alt="flash8 — 256K Hybrid CUDA / AVX-512 Engine" width="100%" />
+  <img src="assets/banner.png" alt="flash8 - 256K Hybrid CUDA / AVX-512 Engine" width="100%" />
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus" alt="C++20" />
-  <img src="https://img.shields.io/badge/CUDA-sm__89%20(Ada)-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_89" />
-  <img src="https://img.shields.io/badge/SIMD-AVX--512%20VNNI-0071C5?style=flat-square" alt="AVX-512 VNNI" />
+  <img src="https://img.shields.io/badge/CUDA-sm__80%2B%20%2F%20sm__89-76B900?style=flat-square&logo=nvidia" alt="CUDA sm_80+ / sm_89" />
+  <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux-4B5563?style=flat-square" alt="Windows and Linux" />
   <img src="https://img.shields.io/badge/Dependencies-Zero-22C55E?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/License-MIT-38BDF8?style=flat-square" alt="MIT License" />
 </p>
 
-**flash8** is a zero-dependency C++20 + CUDA (`sm_89`) + AVX-512 VNNI inference engine built from scratch for **`Qwen4-35B-A3B`** (`qwen4exp`) on **8 GB VRAM + 32 GB DDR5 + NVMe** laptops. It delivers **100%-lossless 256K (`262,144`) context** inference at **47–49 tok/s** with zero Windows WDDM VRAM spillover, fast batched prefill, and an OpenAI-compatible HTTP/SSE server with NVMe-backed multi-session caching.
+**flash8** is a zero-dependency C++20 + CUDA (`sm_80+` / `sm_89`) + AVX-512 VNNI / AVX2 inference engine built from scratch for **`Qwen4-35B-A3B`** (`qwen4exp`) on Windows x64 and Linux x64. It scales automatically from **8 GB VRAM laptops** (hybrid GPU/CPU MoE with zero Windows WDDM spillover) up to **24 GB+ GPUs** (100% VRAM-resident experts, zero-sync full-layer CUDA Graphs, 256K VRAM-resident Q8_0 KV pages, and `B=1024` INT8 Tensor Core prefill), serving an OpenAI-compatible HTTP/SSE API with in-RAM multi-agent session caching.
 
 ---
 
 ## Benchmarks
 
-Reference hardware: **RTX 4060 Laptop (8 GB VRAM)**, **8C/16T AVX-512 VNNI CPU**, **32 GB DDR5-5600** (~41.7 GB/s measured AVX-512 read bandwidth), **NVMe SSD** (Windows x64).  
-Model: **`Qwen4-35B-A3B`** (`qwen4exp`, ~31 GB mixed `IQ3_S` / `IQ4_XS` / `Q4_K` GGUF, 40 trunk blocks + `blk.40` native MTP head), **`ctx = 262,144` (256K)**, 100% lossless (`lm_head = 1.84 ms`, zero WDDM spill):
+Model: **`Qwen4-35B-A3B`** (`qwen4exp`, ~31 GB mixed `IQ3_S` / `IQ4_XS` / `Q4_K` GGUF, 40 trunk blocks + `blk.40` native MTP head), **`ctx = 262,144` (256K)**, 100% lossless.
 
-| Workload | `llama.cpp` (MTP=2, 256K) | **`flash8` Raw (`B=1`)** | **`flash8` MTP-2 (`blk.40`)** | Speedup |
-|---|---:|---:|---:|---:|
-| **0K Decode** (`ctx=262K`) | 14.5 tok/s (`7,810 MiB`) | **36.42 tok/s** | **45.3–48.9 tok/s** (`7,408 MiB`) | **3.1–3.4×** |
-| **32K Decode** (`32,768` filled) | 8.7 tok/s (at 30K) | **39.87 tok/s** (`25.1 ms/tok`) | **49.23 tok/s** (`20.3 ms/tok`) | **5.7×** |
-| **128K Decode** (`131,072` filled) | WDDM spill (`< 8 tok/s`) | **39.95 tok/s** (`25.0 ms/tok`) | **48.44 tok/s** (`20.6 ms/tok`) | **> 6.0×** |
-| **244K Decode** (`250,000` filled) | WDDM spill (`< 7 tok/s`) | **38.43 tok/s** (`26.0 ms/tok`) | **47.04 tok/s** (`21.3 ms/tok`) | **> 6.7×** |
-| **Sampled Decode** (`temp=0.6`, GPU Top-64) | — | — | **42.7–48+ tok/s** | — |
-| **Batched Prefill** (`pp=512` / `2048` / `8192`) | — | **249.5 / 229.2 / 182.3 tok/s** (peak `300 tok/s`) | — | — |
-| **Multi-Session / New-Chat Switch** (`4.3K`–`13.8K` ctx) | Cold re-prefill | **~42–130 ms NVMe restore** (`4K–17K tok/s` eff.) | — | **40–150×** |
-| **Cold Start** | ~12 s | **1.1–1.3 s** | **1.1–1.3 s** | **~9.5×** |
+### 1. NVIDIA L4 (24 GB VRAM, `sm_89`, 72W TDP, 53 GB RAM, Linux x64)
+
+Full-VRAM zero-sync CUDA Graph mode (`10,496` preloaded experts in `18,960 MiB` VRAM, `3,603 MiB` free), 256K VRAM-resident Q8_0 KV pages, `B=1024` INT8 Tensor Core prefill, 11.0 GiB 2 MB HugePage Engram, 20 GiB in-RAM multi-agent slot store:
+
+| Workload | Raw (`B=1`) | **MTP-2 (`blk.40`)** | **MTP-3 (`blk.40`)** |
+|---|---:|---:|---:|
+| **0K Decode** (`ctx=262K`) | 60.65 tok/s | **87.16 tok/s** | **91.53 tok/s** |
+| **32K Decode** (`32,768` filled) | 55.25 tok/s | **88.42 tok/s** | 83.15 tok/s |
+| **128K Decode** (`131,072` filled) | 54.75 tok/s | **89.62 tok/s** | **94.94 tok/s** |
+| **244K Decode** (`250,000` filled) | 53.52 tok/s | **86.94 tok/s** | 81.60 tok/s |
+| **Code Edit Decode** (Hybrid N-gram + MTP-2) | - | **118+ tok/s** | - |
+| **Batched Prefill** (`pp=512` / `2048` / `8192`) | **1,286.2 / 1,360.9 / 1,327.6 tok/s** (peak `1,423.8 tok/s`) | - | - |
+
+### 2. RTX 4060 Laptop (8 GB VRAM, `sm_89`, 8C/16T AVX-512 VNNI, 32 GB DDR5, NVMe, Windows x64)
+
+Hybrid GPU/CPU MoE (`7,412 MiB` VRAM used, `776 MiB` free, zero WDDM spill), IQ3_S-weighted hot VRAM expert cache (`2,290` cached experts), FR-Spec 49K draft shortlist, Hybrid Suffix/N-gram + MTP-2:
+
+| Workload | `llama.cpp` (MTP=2, 256K) | **`flash8` MTP-2 (`blk.40`)** | Speedup |
+|---|---:|---:|---:|
+| **0K Decode** (`ctx=262K`) | 14.5 tok/s (`7,810 MiB`) | **63.9 - 68.5 tok/s** (`7,412 MiB`) | **4.4 - 4.7x** |
+| **32K Decode** (`32,768` filled) | 8.7 tok/s (at 30K) | **66.2 tok/s** | **7.6x** |
+| **128K Decode** (`131,072` filled) | WDDM spill (`< 8 tok/s`) | **60.8 tok/s** | **> 7.5x** |
+| **244K Decode** (`250,000` filled) | WDDM spill (`< 7 tok/s`) | **61.4 tok/s** | **> 8.5x** |
+| **Code Edit Decode** (Hybrid N-gram + MTP-2) | - | **88.6 tok/s** | - |
+| **Batched Prefill** (`pp=512` / `2048` / `8192`) | - | **781.6 / 766.5 / 517.4 tok/s** | - |
+| **Cold Start** | ~12 s | **1.1 - 1.3 s** | **~9.5x** |
 
 ---
 
-## 3-Tier Memory Architecture (256K Context on 8 GB VRAM)
+## Adaptive Memory Architecture
 
-```mermaid
-flowchart LR
-    subgraph VRAM["VRAM — 7.2 GiB (Strict WDDM Headroom)"]
-        T["Non-Expert Trunk Weights<br/>2.54 GiB Native GGML"]
-        S["GDN Recurrent States + PLE<br/>63 MiB"]
-        I["256K QSA 4:1 Indexer Keys<br/>85 MiB (Q8_0)"]
-        M["blk.40 MTP Draft Head<br/>48 Hot Expert Slots"]
-        H["Dynamic Hot MoE Cache<br/>~1,819–1,851 Trunk Experts"]
-    end
+`flash8` probes GPU VRAM and system RAM at startup and selects the optimal memory layout automatically:
 
-    subgraph RAM["System RAM — ~18 GiB (Zero-Copy)"]
-        E["All 10,240 MoE Experts (mmap)<br/>15.03 GiB · 12 AVX-512 VNNI Threads"]
-        K["256K Mapped Pinned Q8_0 KV<br/>2.66 GiB max · Lazy 4096-tok Pages"]
-    end
-
-    subgraph NVME["NVMe SSD — 0 Active RAM"]
-        P["PLE Engram Table<br/>11.52 GiB · 16-Thread Lazy Gather"]
-        C["Multi-Session 256K LRU Slots<br/>4 Chat Slots + Shared Prefix Cache"]
-    end
-
-    E <-->|"Overlap CPU MoE + Async Promote"| H
-    K -->|"Zero-Copy PCIe Gather on copy_stream"| I
-    P -->|"~0.1–0.3 ms/tok"| S
-    C <-->|"~40–130 ms Save / Restore"| K
-```
-
-| Tier | Budget | Contents |
-|---|---|---|
-| **VRAM** | `~7,390–7,408 MiB` (`~780–800 MiB` free) | All non-expert trunk weights (`2.54 GiB`), GDN states (`63 MiB`), full 256K QSA 4:1 pooled indexer keys in Q8_0 (`85 MiB`), `blk.40` MTP head (`48` hot slots), single-snapshot GPU rollback (`63 MiB`), and IQ3_S-weighted dynamic hot MoE cache (`~1,819–1,851` experts, ~60–68% warm decode hit rate). |
-| **System RAM** | `~18 GiB` | All 10,240 MoE routed experts (`15.03 GiB` via `FILE_FLAG_RANDOM_ACCESS` mmap, evaluated on 12 AVX-512 VNNI threads) + lazy-allocated 256K zero-copy mapped pinned Q8_0 KV store (`2.66 GiB` max). |
-| **NVMe SSD** | `0` active RAM | `per_layer_token_embd` Engram table (`11.52 GiB`, 16 parallel lazy row reads/token) + up to 4 full 256K session LRU slots & shared system/workspace prefix caches. |
+- **8 GB VRAM Tier (Hybrid GPU/CPU/NVMe):**
+  - **VRAM (~7.2 GiB, strict WDDM headroom):** All non-expert trunk weights, GDN states (`63 MiB`), full 256K QSA 4:1 pooled indexer keys in Q8_0 (`85 MiB`), `blk.40` MTP head (`64` hot slots), and IQ3_S-weighted dynamic hot MoE cache (`~2,290` experts, ~60-78% warm decode hit rate).
+  - **System RAM (~18 GiB):** All 10,240 routed MoE experts (`mmap`, AVX-512 VNNI / AVX2 parallel evaluation) + lazy-allocated 256K zero-copy mapped pinned Q8_0 KV store (`2.66 GiB` max).
+  - **NVMe SSD:** `per_layer_token_embd` Engram table (`11.52 GiB`, 16 parallel lazy reads/token) + LRU session cache slots.
+- **24 GB+ VRAM Tier (Full-VRAM Zero-Sync Mode):**
+  - **VRAM (~19 GiB + up to 2.7 GiB KV):** 100% of all 41 layers' MoE experts (`10,496` experts) preloaded sequentially at startup, plus all 256K Q8_0 KV pages allocated directly in VRAM (`VRAM-resident KV pages`) whenever headroom permits.
+  - **High-RAM (32 GB+ Linux):** Automatically copies the 11 GiB active Engram + token embedding tables into 2 MB HugePages (`MADV_HUGEPAGE`), releases dead mmap pages for VRAM-resident experts (`MADV_DONTNEED`), and reserves up to 20 GiB for zero-syscall in-RAM multi-agent session slots.
 
 ---
 
 ## Core Engineering Highlights
 
-- **40/40 Chained Mega CUDA Graphs (Zero WDDM Bubbles):** Device-pointer step metadata (`d_step_pos`, `d_mtp_meta`) allows capturing **all 40 trunk layers** (including Layer 1 PLE+GDN and all 10 multi-stream 256K QSA layers), `blk.40` MTP drafts, `lm_head`, and GPU state rollback (`0.1 ms`) into 1 `cudaGraphLaunch` per layer for `B=1` and `B=2..4`.
+- **40/40 Chained & Full-VRAM Zero-Sync CUDA Graphs:** Device-pointer metadata (`d_step_pos`, `d_mtp_meta`) captures all 40 trunk layers (including Layer 1 PLE+GDN and 10 multi-stream 256K QSA layers), `blk.40` MTP drafts, `lm_head`, and `0.1 ms` GPU rollback. On 24 GB+ GPUs where all experts fit in VRAM, `launch_moe_gpu_hits_grouped_dp` removes all 42 host syncs per decode cycle.
+- **Ada / Ampere `sm_80+` INT8 Tensor Core (`mma.sync.aligned.m16n8k32`) Prefill:**
+  - Dense `Q8_0` SoA GEMMs (`B >= 16`) copy raw `int8` weights directly to shared memory with inline `X` Q8 quantization (1.7x faster than FP16 WMMA).
+  - `IQ3_S` and `IQ4_XS` prefill MoE (`M=16, N=128, K=32`) dequantize directly to `int8` with shared-memory LUTs and zero-sync on-GPU tile building (`launch_moe_gpu_wmma_grouped_dp`), scaling up to single-pass `B=1024` on 15 GB+ GPUs (with automatic FP16 WMMA fallback for `Q4_K` and `sm_75`).
+  - Batched Layer 1 PLE (`launch_ple_mix_batch`) replaces `2*B` serial kernel launches with 2 launches.
 - **100% GPU-Autonomous 256K QSA Pipeline:**
-  - Fused Q8_0 query quantization + 4-lane-per-pool `__dp4a` 256K pool scoring (`0.36 ms`/10L, `237 GB/s`).
-  - Parallel 256-thread reverse-prefix Top-K threshold scan + lock-free 4096-slot shared-memory union deduplication (zero host syncs).
-  - Persistent 16-block zero-copy PCIe gather on `copy_stream` overlapped concurrently with `attn_q/k/v`.
-  - 64-thread (`float4` + `uint16_t`) Tile-4 `kGqaSplits=24` Split-K Flash-Decoding (`0.76 ms`/10L, bit-exact FP32).
-- **512-Thread Register-Resident GDN (`0` stack spill):** `sr[32]` stays 100% in registers (`0.43 ms`/30L at `B=1`, `0.64 ms`/30L at `B=3`).
-- **Fast `B=512` Prefill Pipeline:**
-  - **AVX-512 VNNI `4×4` packed CPU MoE kernels** (`IQ3_S`, `IQ4_XS`, `Q4_K`, up to `418 tok/s` CPU MoE) reading and dequantizing each expert row once across all routed tokens.
-  - **Ada `sm_89` Tensor Core WMMA tiled GEMMs (`64×64×32`, FP16→FP32)** for `B >= 16` across `Q8_0`, `BF16`, `F32`, `Q4_K`, and `Q6_K` (`3.0×` faster GPU prefill).
-  - **64-thread GQA-8 causal batch attention** (8× less KV traffic for `0K–2K` prefill) + formally disjoint phase scratch aliasing (`B=512` in `+46 MiB` VRAM).
-- **Native `blk.40` MTP-2 Speculative Decoding + GPU Top-64 Graph:**
-  - Lossless 2-step speculative drafting + batched `B=3` verification + `0.1 ms` graphed GPU rollback.
-  - Exact 2-stage GPU Top-64 kernel captured inside the chained head CUDA Graph (`1.5 KB` D2H instead of `3 MB` raw logits + `<0.002 ms` zero-allocation Leviathan et al. sampler), keeping full speed even at `temperature > 0`.
-- **NVMe Multi-Session 256K Cache + Auto-Learned Shared Prefix Cache:**
-  - In-RAM `StateSnapshot` before atomic `<|im_start|>` for zero-disk-I/O multi-turn continuation (immune to `\n\n` / `<tool_call>` BPE boundary merges).
-  - Automatic NVMe checkpointing of both `<|im_start|>system ... <|im_end|>` (system prompt + tool schemas) and learned static injected workspace context (e.g., repo guidelines / skill catalogs before volatile timestamps).
-  - Up to 4 LRU full-session 256K NVMe slots (GDN + PLE + QSA indexer pools + full paged Q8_0 KV, cleaned up automatically on exit) + live console prefill progress/ETA logs.
+  - Decode (`B <= 4`): fused Q8_0 `__dp4a` pool scoring, parallel 256-thread histogram Top-K + 4096-slot shared-memory union deduplication, overlapped `copy_stream` gather, and 64-thread Split-K Flash-Decoding.
+  - Prefill (`pos > 2048` on VRAM-resident KV): `launch_qsa_prefill_paged_direct` batches 32 tokens with multi-token DP4A scoring, shared-memory histograms, parallel per-token Top-K tiebreaking, and zero-gather direct-paged WMMA FP16 GQA-8 attention (keeping `pp=8192` flat at `1,327 tok/s` on L4).
+- **Split-4 Register-Resident GDN:** 128-CTA split-4 exact FP32 GDN (`k_gdn_recurrent_gated_batch_split4`) with 0 stack spill.
+- **Native `blk.40` MTP + FR-Spec + Hybrid Suffix/N-gram Speculative Decoding:**
+  - 49,152-token FR-Spec draft shortlist (+ dynamic prompt/special tokens) keeps MTP drafting at `~1.5-2.8 ms`.
+  - Lossless 3-gram/4-gram suffix matching boosts repetitive code-edit throughput up to `88.6 tok/s` (RTX 4060) and `118+ tok/s` (L4).
+  - Exact GPU Top-64 kernel captured inside the chained head CUDA Graph (`1.5 KB` D2H instead of `3 MB` raw logits) preserves full speed at `temperature > 0`.
+- **Multi-Agent Session Cache & Coding-Agent OpenAI Server:**
+  - Lock-free `/health` endpoint with strict FIFO inference queueing (`max_conns=64`), Bearer API key auth (`--api-key` / `F8_API_KEY`), and `X-Accel-Buffering: no` for reverse proxies.
+  - Direct in-RAM session slot store (`--ram-slots-mib`, auto up to 20 GiB on High-RAM Linux / 8 GiB on 32 GB+ Windows) with seamless `--session-dir` (auto `/dev/shm` on Linux) fallback, up to 32 concurrent LRU slots (`--slots`), automatic system + learned workspace prefix caching, and automatic 8K-token mid-conversation RAM checkpoints for fast message edits and subagent branching.
+  - Native Qwen4 chat template with segmented anti-injection tokenization, `reasoning_effort` (`off`/`low`/`medium`/`high`), `preserve_thinking`, `tool_choice` (`none`/`auto`/`required`/named function), schema-aware XML `<tool_call>` parameter coercion, `stop` sequences, `stream_options.include_usage`, and `/v1/completions` support.
 
 ---
 
 ## Requirements
 
-- **OS:** Windows 10/11 x64
-- **GPU:** NVIDIA RTX 40-series (`sm_89`, 8 GB+ VRAM) with CUDA Toolkit 12.x / 13.x (`CUDA_PATH` set)
-- **CPU:** x86-64 CPU with **AVX-512F + AVX-512BW + AVX-512 VNNI** (e.g., AMD Zen 4/5 or Intel Ice Lake / Sapphire Rapids+)
-- **RAM / Storage:** 32 GB+ DDR5 RAM + NVMe SSD
-- **Build Tools:** Visual Studio 2022+ (MSVC C++20) with CMake & Ninja
+- **OS:** Windows 10/11 x64 or Linux x64
+- **GPU:** NVIDIA GPU with CUDA Toolkit 12.x / 13.x (`sm_80+` / `sm_89` recommended; `sm_75` supported via FP16 WMMA fallback), 8 GB+ VRAM
+- **CPU:** x86-64 CPU (AVX-512 VNNI recommended for 8 GB hybrid mode; AVX2 fallback supported via `-DF8_AVX512=OFF` on MSVC or `-march=native` on Linux)
+- **RAM / Storage:** 32 GB+ RAM (or 53 GB High-RAM for HugePage Engram + in-RAM session slots) and NVMe SSD
+- **Build Tools:** CMake + Ninja + C++20 compiler (Visual Studio 2022+ on Windows, GCC 11+ / Clang on Linux)
 - **Model:** A `Qwen4-35B-A3B` (`qwen4exp`) GGUF file (with native `blk.40` MTP block recommended)
 
 ---
 
 ## Build & Test
+
+### Windows (MSVC + CUDA)
 
 `scripts\build.bat` automatically detects Visual Studio (via `vswhere.exe`) and `nvcc` (via `PATH` / `CUDA_PATH`):
 
@@ -112,9 +106,18 @@ scripts\build.bat build
 scripts\build.bat test
 ```
 
-You can override the target CUDA architecture with `set F8_CUDA_ARCH=89` (default `89`) before running `configure`.
+### Linux (GCC/Clang + CUDA)
 
-All 7 unit/smoke tests run via CTest (`gguf`, `tokenizer`, `kda`, `layers`, `gdn_layer`, `qsa`, `cuda_smoke`).
+`scripts/build.sh` automatically detects the GPU compute capability via `nvidia-smi`:
+
+```bash
+chmod +x scripts/build.sh
+./scripts/build.sh test
+```
+
+Override the target CUDA architecture on either platform with `F8_CUDA_ARCH=89` (or `86`, `80`, `75`) before configuring.
+
+All 8 CTest suites run automatically (`gguf`, `tokenizer`, `server`, `kda`, `layers`, `gdn_layer`, `qsa`, `cuda_smoke`).
 
 ---
 
@@ -122,51 +125,61 @@ All 7 unit/smoke tests run via CTest (`gguf`, `tokenizer`, `kda`, `layers`, `gdn
 
 ### 1. OpenAI-Compatible HTTP/SSE Server
 
-```bat
-scripts\flash8_server.bat path\to\qwen4-35b-a3b.gguf
-```
-
-Or invoke directly with custom flags:
+Windows:
 
 ```bat
 build\flash8_server.exe path\to\qwen4-35b-a3b.gguf --ctx 262144 --port 8080 --threads 12 --headroom 830 --mtp-depth 2
 ```
 
+Linux (24 GB+ GPU with High-RAM):
+
+```bash
+./build/flash8_server /path/to/qwen4-35b-a3b.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 262144 --threads 10 \
+  --headroom 512 --mtp-depth 2 --slots 24 \
+  --moe-profile /path/to/moe_profile_sm89.bin
+```
+
 **CLI Flags:**
 - `--ctx <n>`: Maximum context length (default `262144`)
 - `--port <n>` / `--host <ip>`: Bind address (default `127.0.0.1:8080`)
-- `--threads <n>`: CPU MoE thread count (default `12`)
-- `--headroom <mib>`: VRAM headroom below WDDM limit (default `830`; raise if other GPU apps are open)
+- `--threads <n>`: CPU MoE / Engram thread count (default `12`)
+- `--headroom <mib>`: VRAM headroom below limit (default `830` on Windows; `512` is safe on headless Linux)
+- `--cache-mib <mib>`: Cap VRAM MoE expert cache (`0` = auto)
 - `--mtp-depth <0..3>` / `--no-mtp`: Native `blk.40` speculative draft depth (default `2`)
-- `--no-think`: Disable `<think>` reasoning prefix by default (still toggleable per request via `reasoning_effort` or `enable_thinking`)
+- `--slots <1..32>`: Concurrent cached conversation slots (default `8`)
+- `--ram-slots-mib <n>` / `--no-ram-slots`: In-RAM session slot budget in MiB (`0` = auto, `<0` = disk/tmpfs only)
+- `--session-dir <path>`: Session snapshot fallback directory (auto `/dev/shm` on Linux)
+- `--moe-profile <path>` / `--no-moe-profile`: Persistent warm MoE cache profile for fast restarts
+- `--api-key <secret>`: Require `Authorization: Bearer <secret>` on `/v1/*` (also reads `F8_API_KEY` env var)
+- `--no-think`: Disable `<think>` reasoning prefix by default (toggleable per request via `reasoning_effort` or `enable_thinking`)
 - `--alias <name>`: Model ID exposed on `/v1/models` (default `qwen4-35b-a3b`)
 
-**Supported Endpoints & Features:**
-- `GET /health` — Engine status, MoE cache hit rate, MTP acceptance rate, and NVMe cache slot stats
-- `GET /v1/models` — OpenAI model listing with `context_length`
-- `POST /v1/chat/completions` — Streaming SSE & non-streaming, Qwen4 chat template (`role: "developer"` → `"system"`), `reasoning_effort` (`off`/`none`/`low`/`medium`/`high`), `reasoning_content` (`<think>`), OpenAI `tool_calls` (`<tool_call>`), and `usage.prompt_tokens_details.cached_tokens`
-- `POST /completion` — Raw prompt completion endpoint
-
-**Client Configuration (OpenAI-Compatible Coding Agents):**
-- **Base URL:** `http://127.0.0.1:8080/v1`
-- **Model ID:** `qwen4-35b-a3b`
-- **API Key:** any non-empty string (e.g., `local`)
+**Supported Endpoints:**
+- `GET /health`: Non-blocking engine status, MoE hit rate, MTP acceptance rate, cached slot counts, and `ram_cache_mib`
+- `GET /v1/models`: OpenAI model listing with `context_length`
+- `POST /v1/chat/completions`: Streaming SSE and non-streaming chat completions (`reasoning_effort`, `reasoning_content`, `preserve_thinking`, `tools`, `tool_choice`, `stop`, `stream_options.include_usage`, `usage.prompt_tokens_details.cached_tokens`)
+- `POST /v1/completions`: OpenAI text completions (streaming SSE and non-streaming)
+- `POST /completion`: Raw prompt completion endpoint with per-phase timing stats
 
 ### 2. Benchmark Tool
 
-```bat
-build\bench_cuda.exe path\to\qwen4-35b-a3b.gguf 262144 128 12 2 830
+```bash
+./build/bench_cuda path/to/qwen4-35b-a3b.gguf 262144 64 10 2 512
 ```
 
-Set `F8_PROFILE=1` for detailed per-phase GPU/CPU/QSA/MTP timing breakdowns, or `F8_BENCH_PP8K=1` to include an 8,192-token sparse-QSA prefill benchmark.
+Environment variables:
+- `F8_PROFILE=1`: Per-phase GPU/CPU/Engram/QSA/MTP timing breakdown
+- `F8_BENCH_PP8K=1`: Include an 8,192-token sparse-QSA prefill benchmark
+- `F8_PREFILL_BATCH=<n>`: Override prefill batch size (auto `512` on 8 GB, `1024` on 15 GB+ GPUs)
+- `F8_NO_VRAM_KV=1` / `F8_NO_HUGEPAGE_ENGRAM=1` / `F8_NO_FULL_VRAM_GRAPH=1`: Diagnostic toggles
 
 ---
 
 ## Scope & Known Limitations
 
-- **Model-specific by design:** Engineered specifically for the `qwen4exp` architecture (`Qwen4-35B-A3B`: Hyper-Connections + GDN linear attention + 256K QSA sparse attention + PLE Engram + 256-expert MoE + `blk.40` MTP). It is not a general-purpose runtime for arbitrary model families.
-- **Platform:** Currently targets **Windows x64** (`Winsock2` HTTP server, Win32 `CreateFileA` mmap) + **CUDA `sm_89`** + **AVX-512 VNNI**. Linux/POSIX port and AVX2 fallback paths are straightforward future contributions.
-- **Cold prefill physics:** Because routed MoE weights (`15 GiB`) live in system DDR5, the very first cold prefill of a huge 10K–14K coding-agent prompt is bounded by DDR5 memory bandwidth (~180–250 tok/s). Subsequent turns and new chats automatically hit the in-RAM snapshot or NVMe shared-prefix cache in milliseconds.
+- **Model-specific by design:** Engineered specifically for the `qwen4exp` architecture (`Qwen4-35B-A3B`: Hyper-Connections + GDN linear attention + 256K QSA sparse attention + PLE Engram + 256-expert MoE + `blk.40` MTP). Text-only (no vision projector).
+- **8 GB cold prefill:** On 8 GB GPUs where ~78% of MoE weights stay in system DDR5, the first cold prefill of a large prompt is bounded by DDR5 bandwidth and PCIe offload (~517-781 tok/s). Subsequent turns and multi-agent switches hit in-RAM / NVMe prefix caches in milliseconds.
 
 ---
 
@@ -175,21 +188,22 @@ Set `F8_PROFILE=1` for detailed per-phase GPU/CPU/QSA/MTP timing breakdowns, or 
 ```text
 flash8/
 ├── assets/banner.png          # Project banner
-├── CMakeLists.txt             # Zero-dependency CMake build (C++20 + CUDA)
+├── CMakeLists.txt             # Zero-dependency CMake build (C++20 + CUDA, Windows & Linux)
 ├── LICENSE                    # MIT License
 ├── scripts/
-│   ├── build.bat              # Auto-detecting VS + CUDA build/test wrapper
-│   ├── flash8_server.bat      # Portable server launcher
+│   ├── build.bat              # Windows VS + CUDA build/test wrapper
+│   ├── build.sh               # Linux GCC/Clang + CUDA build/test wrapper
+│   ├── flash8_server.bat      # Windows server launcher
 │   ├── dump_*_ref.py          # NumPy golden reference generators for unit tests
 │   └── gen_unicode.py         # Unicode table generator for BPE pre-tokenizer
 ├── src/
-│   ├── core/                  # Common utils, zero-copy mmap, thread pool
-│   ├── format/                # Native GGUF parser, JSON parser, BPE tokenizer
-│   ├── model/                 # Qwen4 config, GGUF loader, 256K Hybrid CUDA Engine
-│   ├── ops/cpu/               # AVX-512 VNNI quant/MoE kernels + CPU reference ops
-│   ├── ops/cuda/              # sm_89 CUDA kernels (WMMA GEMM, QSA, GDN, HC, Top-64, MTP)
-│   └── server/                # OpenAI HTTP/SSE server, chat template, fast sampler
-├── tests/                     # 7 CTest unit & CUDA smoke tests + reference fixtures
+│   ├── core/                  # Common utils, cross-platform mmap, thread pool
+│   ├── format/                # Native GGUF parser, strict JSON parser, BPE tokenizer
+│   ├── model/                 # Qwen4 config, GGUF loader, 256K Hybrid / Full-VRAM CUDA Engine
+│   ├── ops/cpu/               # AVX-512 VNNI / AVX2 quant & MoE kernels + CPU reference ops
+│   ├── ops/cuda/              # sm_80+/sm_89 CUDA kernels (INT8 TC, WMMA, QSA, GDN, HC, PLE, MTP)
+│   └── server/                # OpenAI HTTP/SSE server, Qwen4 chat template, fast sampler
+├── tests/                     # 8 CTest suites (gguf, tokenizer, server, kda, layers, gdn, qsa, cuda_smoke)
 └── tools/                     # flash8_server, bench_cuda, gguf_info, hwbench, compare_logits
 ```
 

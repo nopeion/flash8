@@ -54,6 +54,9 @@ target_link_libraries(test_gguf PRIVATE f8_common Threads::Threads)
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE f8_common Threads::Threads)
 
+add_executable(test_server tests/test_server.cpp)
+target_link_libraries(test_server PRIVATE f8_common)
+
 add_executable(test_kda tests/test_kda.cpp)
 target_link_libraries(test_kda PRIVATE f8_common Threads::Threads)
 
@@ -69,6 +72,7 @@ target_link_libraries(test_qsa PRIVATE f8_common Threads::Threads)
 enable_testing()
 add_test(NAME gguf COMMAND test_gguf)
 add_test(NAME tokenizer COMMAND test_tokenizer)
+add_test(NAME server COMMAND test_server)
 add_test(NAME kda COMMAND test_kda)
 add_test(NAME layers COMMAND test_layers)
 add_test(NAME gdn_layer COMMAND test_gdn_layer)
