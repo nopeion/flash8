@@ -123,6 +123,11 @@ public:
     bool save_full_session(const std::string& file_path) const;
     bool restore_full_session(const std::string& file_path);
 
+    // Direct in-memory session serialization for RAM slot store (same binary layout as file API).
+    size_t estimate_full_session_bytes() const;
+    bool save_full_session_mem(std::vector<uint8_t>& out_buf) const;
+    bool restore_full_session_mem(const std::vector<uint8_t>& in_buf);
+
     // Save/load persistent warm MoE expert cache profile (hot expert IDs + frequencies
     // for all trunk layers + blk.40) so server restarts skip cold-cache warmup (~270ms load).
     bool save_moe_profile(const std::string& file_path) const;

@@ -17,6 +17,11 @@
 #include <exception>
 #include <mutex>
 #include <thread>
+#ifndef _WIN32
+#include <fstream>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace f8 {
 
@@ -329,12 +334,13 @@ struct Qwen4CudaEngine::Impl {
     // Hot MoE expert cache in VRAM
     std::vector<LayerMoeCache> moe_cache;
 
-    // Max batch size for chunked prefill (512) & MTP speculative verify (3)
-    static constexpr uint32_t kMaxBatch = 512;
+    // Max batch size for chunked prefill (512 on 8 GB, 1024 on >= 15 GB) & MTP speculative verify (<= 4)
+    static constexpr uint32_t kMaxBatchCap = 1024;
     static constexpr uint32_t kMaxLogitsBatch = 4;
-    uint32_t prefill_batch = kMaxBatch;
+    uint32_t max_batch = 512;
+    uint32_t prefill_batch = 512;
 
-    // GPU scratch buffers (sized for kMaxBatch tokens)
+    // GPU scratch buffers (sized for max_batch tokens)
     float* d_emb = nullptr;
     float* d_res_hc = nullptr;
     float* d_cur = nullptr;
@@ -466,7 +472,13 @@ struct Qwen4CudaEngine::Impl {
     std::vector<uint32_t> idx_sort_buf;
     std::vector<int32_t> sel_buf;
     std::vector<CpuMoeTask> cpu_tasks_buf;
-    int64_t ple_all_rows_buf[kMaxBatch * 32] = {};
+    std::vector<int64_t> ple_all_rows_buf;
+
+    // Optional Linux 2 MB HugePage backing for Engram and token embeddings
+    void* ple_huge_ptr = nullptr;
+    size_t ple_huge_bytes = 0;
+    void* emb_huge_ptr = nullptr;
+    size_t emb_huge_bytes = 0;
 
     // Tracking
     uint32_t pos = 0;
@@ -645,6 +657,10 @@ struct Qwen4CudaEngine::Impl {
         if (stream) cudaStreamDestroy(stream);
         for (void* p : all_d_allocs) cudaFree(p);
         for (void* p : all_h_pinned) cudaFreeHost(p);
+#ifndef _WIN32
+        if (ple_huge_ptr && ple_huge_bytes > 0) munmap(ple_huge_ptr, ple_huge_bytes);
+        if (emb_huge_ptr && emb_huge_bytes > 0) munmap(emb_huge_ptr, emb_huge_bytes);
+#endif
     }
 
     void* d_alloc(size_t bytes) {
@@ -987,6 +1003,15 @@ struct Qwen4CudaEngine::Impl {
         return 0u;
     }
 
+    const uint8_t* ple_data_ptr() const {
+        return ple_huge_ptr ? static_cast<const uint8_t*>(ple_huge_ptr)
+                            : static_cast<const uint8_t*>(m.per_layer_token_embd.data);
+    }
+    const uint8_t* emb_data_ptr() const {
+        return emb_huge_ptr ? static_cast<const uint8_t*>(emb_huge_ptr)
+                            : static_cast<const uint8_t*>(m.token_embd.data);
+    }
+
     void dequant_tok_to_h_emb(int32_t tok_id) {
         if (emb_copy_pending) {
             CUDA_OK(cudaEventSynchronize(emb_ev));
@@ -995,7 +1020,7 @@ struct Qwen4CudaEngine::Impl {
         const uint32_t hidden = m.cfg.hidden;
         const size_t emb_rb = row_nbytes(m.token_embd.type, hidden);
         dequant_row(m.token_embd.type,
-                    static_cast<const uint8_t*>(m.token_embd.data) + size_t(tok_id) * emb_rb,
+                    emb_data_ptr() + size_t(tok_id) * emb_rb,
                     h_emb, hidden);
     }
 
@@ -1006,7 +1031,7 @@ struct Qwen4CudaEngine::Impl {
         }
         const uint32_t hidden = m.cfg.hidden;
         const size_t emb_rb = row_nbytes(m.token_embd.type, hidden);
-        const auto* base = static_cast<const uint8_t*>(m.token_embd.data);
+        const auto* base = emb_data_ptr();
         if (B <= 4u) {
             for (uint32_t t = 0; t < B; t++) {
                 dequant_row(m.token_embd.type, base + size_t(toks[t]) * emb_rb,
@@ -1033,7 +1058,7 @@ struct Qwen4CudaEngine::Impl {
         int64_t rows[32];
         ple_hash_rows(cfg.ple, token_id, ple_prev, rows);
         const size_t ple_rb = row_nbytes(m.per_layer_token_embd.type, hd);
-        const auto* ple_base = static_cast<const uint8_t*>(m.per_layer_token_embd.data);
+        const auto* ple_base = ple_data_ptr();
         pool.parallel_range(n_heads, [&](uint32_t b0, uint32_t b1) {
             for (uint32_t h = b0; h < b1; h++) {
                 dequant_row(m.per_layer_token_embd.type,
@@ -1052,7 +1077,7 @@ struct Qwen4CudaEngine::Impl {
         const uint32_t n_heads = cfg.ple.n_heads();
         const uint32_t hd = cfg.ple.head_dim;
         const uint32_t hidden = cfg.hidden;
-        int64_t* all_rows = ple_all_rows_buf;
+        int64_t* all_rows = ple_all_rows_buf.data();
         for (uint32_t t = 0; t < B; t++) {
             ple_hash_rows(cfg.ple, toks[t], ple_prev, all_rows + size_t(t) * n_heads);
             if (save_spec_snaps && t + 1 < B && t < 3) {
@@ -1060,7 +1085,7 @@ struct Qwen4CudaEngine::Impl {
             }
         }
         const size_t ple_rb = row_nbytes(m.per_layer_token_embd.type, hd);
-        const auto* ple_base = static_cast<const uint8_t*>(m.per_layer_token_embd.data);
+        const auto* ple_base = ple_data_ptr();
         pool.parallel_range(B * n_heads, [&](uint32_t b0, uint32_t b1) {
             for (uint32_t idx = b0; idx < b1; idx++) {
                 const uint32_t t = idx / n_heads;
@@ -1498,10 +1523,36 @@ struct Qwen4CudaEngine::Impl {
         h_topk_tie_idx = static_cast<uint32_t*>(h_alloc_pinned(size_t(kMaxLogitsBatch) * kMaxTopkTies * sizeof(uint32_t)));
         h_topk_tie_val = static_cast<float*>(h_alloc_pinned(size_t(kMaxLogitsBatch) * kMaxTopkTies * sizeof(float)));
 
-        // 4. Allocate GPU & pinned host scratch buffers (sized for kMaxBatch = 512,
+        // Select dynamic max_batch before Section 4 scratch allocation (1024 on >= 15 GB GPUs, 512 on 8 GB).
+        {
+            size_t f_init = 0, t_init = 0;
+            CUDA_OK(cudaMemGetInfo(&f_init, &t_init));
+            max_batch = (t_init >= (15ull << 30)) ? kMaxBatchCap : 512u;
+            if (const char* epb = std::getenv("F8_PREFILL_BATCH")) {
+                int v = std::atoi(epb);
+                if (v >= 16) {
+                    const uint32_t uv = std::min<uint32_t>(kMaxBatchCap, uint32_t(v));
+                    if (uv <= 512u) {
+                        max_batch = 512u;
+                    } else if (t_init >= (15ull << 30)) {
+                        max_batch = uv;
+                    } else {
+                        max_batch = 512u;
+                    }
+                }
+            }
+            prefill_batch = max_batch;
+            if (max_batch > 512u) {
+                printf("[flash8] Prefill batch size: %u\n", max_batch);
+                fflush(stdout);
+            }
+        }
+
+        // 4. Allocate GPU & pinned host scratch buffers (sized for max_batch,
         //    with formally disjoint phase aliasing across Embed/PLE/HC/GDN/QSA/FFN!)
         auto df = [&](size_t n) { return static_cast<float*>(d_alloc(n * sizeof(float))); };
-        const size_t MB = kMaxBatch;
+        const size_t MB = max_batch;
+        ple_all_rows_buf.resize(MB * 32u);
         const uint32_t max_ff = std::max(cfg.moe.expert_ff, cfg.moe.shared_ff);
         d_res_hc = df(MB * hc_dim);
         d_cur = df(MB * hidden);
@@ -1854,6 +1905,124 @@ struct Qwen4CudaEngine::Impl {
             fflush(stdout);
         }
 
+#ifndef _WIN32
+        {
+            auto madvise_dontneed_interior = [](const void* ptr, size_t bytes) -> size_t {
+                if (!ptr || bytes == 0) return 0;
+                const uintptr_t page = 4096u;
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+                const uintptr_t lo = (addr + page - 1u) & ~(page - 1u);
+                const uintptr_t hi = (addr + bytes) & ~(page - 1u);
+                if (hi <= lo) return 0;
+                const size_t len = static_cast<size_t>(hi - lo);
+                if (madvise(reinterpret_cast<void*>(lo), len, MADV_DONTNEED) == 0) {
+                    return len;
+                }
+                return 0;
+            };
+
+            size_t freed_mmap_bytes = 0;
+            auto release_layer_exps = [&](const LayerMoeCache& mc, const Qwen4BlockWeights& b,
+                                          const DeviceBlock& db) {
+                if (mc.next_free_slot < cfg.moe.n_experts) return;
+                freed_mmap_bytes += madvise_dontneed_interior(
+                    b.ffn_gate_exps.data, size_t(db.exp_gate_bytes) * cfg.moe.n_experts);
+                freed_mmap_bytes += madvise_dontneed_interior(
+                    b.ffn_up_exps.data, size_t(db.exp_up_bytes) * cfg.moe.n_experts);
+                freed_mmap_bytes += madvise_dontneed_interior(
+                    b.ffn_down_exps.data, size_t(db.exp_down_bytes) * cfg.moe.n_experts);
+            };
+            for (uint32_t il = 0; il < cfg.n_layers; il++) {
+                release_layer_exps(moe_cache[il], m.blocks[il], d_blocks[il]);
+            }
+            if (mtp_ready) {
+                release_layer_exps(mtp_moe_cache, m.blocks[cfg.n_layers], d_mtp_block);
+            }
+
+            size_t hp_bytes = 0;
+            Timer t_hp;
+            if (std::getenv("F8_NO_HUGEPAGE_ENGRAM") == nullptr) {
+                const size_t ple_bytes = m.per_layer_token_embd.valid()
+                    ? size_t(m.per_layer_token_embd.size) : 0u;
+                const size_t emb_bytes = m.token_embd.valid()
+                    ? size_t(m.token_embd.size) : 0u;
+                size_t mem_avail_b = 0;
+                {
+                    std::ifstream minfo("/proc/meminfo");
+                    std::string line;
+                    while (std::getline(minfo, line)) {
+                        if (line.rfind("MemAvailable:", 0) == 0) {
+                            const uint64_t val_kb = static_cast<uint64_t>(
+                                std::strtoull(line.c_str() + 13, nullptr, 10));
+                            mem_avail_b = size_t(val_kb) * 1024u;
+                            break;
+                        }
+                    }
+                }
+                const size_t need_b = ple_bytes + emb_bytes;
+                if (need_b > 0u && mem_avail_b >= need_b + (8ull << 30)) {
+                    auto alloc_huge_copy = [&](const void* src, size_t bytes,
+                                               void*& out_ptr, size_t& out_sz) -> bool {
+                        if (!src || bytes == 0u) return false;
+                        const size_t hp = 2ull << 20;
+                        const size_t aligned_sz = (bytes + hp - 1u) & ~(hp - 1u);
+                        void* raw = mmap(nullptr, aligned_sz + hp, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (raw == MAP_FAILED) return false;
+                        const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+                        const uintptr_t aligned_addr = (raw_addr + hp - 1u) & ~(hp - 1u);
+                        const size_t lead = static_cast<size_t>(aligned_addr - raw_addr);
+                        const size_t trail = hp - lead;
+                        if (lead > 0u) munmap(raw, lead);
+                        if (trail > 0u) munmap(reinterpret_cast<void*>(aligned_addr + aligned_sz), trail);
+                        void* p = reinterpret_cast<void*>(aligned_addr);
+#ifdef MADV_HUGEPAGE
+                        (void)madvise(p, aligned_sz, MADV_HUGEPAGE);
+#endif
+                        const size_t chunk = 4ull << 20;
+                        const uint32_t n_chunks = uint32_t((bytes + chunk - 1u) / chunk);
+                        const auto* s = static_cast<const uint8_t*>(src);
+                        auto* d = static_cast<uint8_t*>(p);
+                        pool.parallel_range(n_chunks, [&](uint32_t c0, uint32_t c1) {
+                            for (uint32_t c = c0; c < c1; c++) {
+                                const size_t off = size_t(c) * chunk;
+                                const size_t len = std::min(chunk, bytes - off);
+                                std::memcpy(d + off, s + off, len);
+                            }
+                        });
+                        out_ptr = p;
+                        out_sz = aligned_sz;
+                        return true;
+                    };
+                    if (ple_bytes > 0u &&
+                        alloc_huge_copy(m.per_layer_token_embd.data, ple_bytes,
+                                        ple_huge_ptr, ple_huge_bytes)) {
+                        hp_bytes += ple_bytes;
+                        freed_mmap_bytes += madvise_dontneed_interior(
+                            m.per_layer_token_embd.data, ple_bytes);
+                    }
+                    if (emb_bytes > 0u &&
+                        alloc_huge_copy(m.token_embd.data, emb_bytes,
+                                        emb_huge_ptr, emb_huge_bytes)) {
+                        hp_bytes += emb_bytes;
+                        freed_mmap_bytes += madvise_dontneed_interior(
+                            m.token_embd.data, emb_bytes);
+                    }
+                }
+            }
+            if (hp_bytes > 0u) {
+                printf("[flash8] Engram+Emb pinned in 2MB HugePages (%.2f GiB in %.0f ms); released %.2f GiB VRAM-cached mmap pages\n",
+                       double(hp_bytes) / double(1ull << 30), t_hp.ms(),
+                       double(freed_mmap_bytes) / double(1ull << 30));
+                fflush(stdout);
+            } else if (freed_mmap_bytes > 0u) {
+                printf("[flash8] Released %.2f GiB VRAM-cached mmap pages\n",
+                       double(freed_mmap_bytes) / double(1ull << 30));
+                fflush(stdout);
+            }
+        }
+#endif
+
         const bool no_fv_graph = (std::getenv("F8_NO_FULL_VRAM_GRAPH") != nullptr);
         if (!no_fv_graph && cfg.moe.n_active <= 8u) {
             all_vram_trunk = (cfg.n_layers > 0u);
@@ -1900,7 +2069,7 @@ struct Qwen4CudaEngine::Impl {
         }
         if (const char* epb = std::getenv("F8_PREFILL_BATCH")) {
             int v = std::atoi(epb);
-            if (v >= 16 && v <= int(kMaxBatch)) prefill_batch = uint32_t(v);
+            if (v >= 16 && v <= int(max_batch)) prefill_batch = uint32_t(v);
         }
 
         reset_state();
@@ -2772,8 +2941,8 @@ struct Qwen4CudaEngine::Impl {
         return *h_argmax_id;
     }
 
-    // Batched forward pass for B tokens (1 <= B <= kMaxBatch).
-    // Used by BOTH chunked prefill (B=128) and MTP speculative verify (B=3)!
+    // Batched forward pass for B tokens (1 <= B <= max_batch).
+    // Used by BOTH chunked prefill (B=512 or 1024) and MTP speculative verify (B<=4)!
     // If compute_all_logits is true (requires B <= kMaxLogitsBatch), computes logits &
     // argmax for all B tokens into argmax_out[0..B-1] (and optional last_logits_out for all B).
     // Otherwise if compute_last_logits is true, computes logits only for token B-1.
@@ -2787,7 +2956,7 @@ struct Qwen4CudaEngine::Impl {
             return id;
         }
         const ModelConfig& cfg = m.cfg;
-        F8_CHECK(B <= kMaxBatch, "step_batch: B > kMaxBatch");
+        F8_CHECK(B <= max_batch, "step_batch: B > max_batch");
         F8_CHECK(pos + B <= ecfg.max_ctx, "Qwen4CudaEngine: sequence exceeded max_ctx");
         if (compute_all_logits) F8_CHECK(B <= kMaxLogitsBatch, "compute_all_logits requires B <= 4");
         if (save_spec_snaps) F8_CHECK(mtp_ready && B <= kMaxLogitsBatch, "save_spec_snaps requires mtp_ready and B <= 4");
@@ -3169,17 +3338,26 @@ struct Qwen4CudaEngine::Impl {
                     gemm_dt(db.ple_key, d_ple_emb, d_ple_key, hc_dim, hidden, B);
                     gemm_dt(db.ple_value, d_ple_emb, d_ple_val, hidden, hidden, B);
                 }
-                for (uint32_t t = 0; t < B; t++) {
-                    cu::launch_ple_mix(d_ple_key + size_t(t) * hc_dim,
-                                       d_ple_val + size_t(t) * hidden,
-                                       db.ple_norm_key, db.ple_norm_query, db.ple_norm_conv, db.ple_conv1d,
-                                       d_ple_conv, d_res_hc + size_t(t) * hc_dim,
-                                       hc_cnt, hidden, cfg.ple.conv_kernel, cfg.ple.ngram_size,
-                                       cfg.rms_eps, stream);
-                    if (save_spec_snaps && t + 1 < B && t < 3) {
-                        CUDA_OK(cudaMemcpyAsync(d_ple_conv_snap[t], d_ple_conv,
-                                                ple_conv_floats * sizeof(float),
-                                                cudaMemcpyDeviceToDevice, stream));
+                if (B > 1u && !save_spec_snaps) {
+                    cu::launch_ple_mix_batch(
+                        d_ple_key, d_ple_val,
+                        db.ple_norm_key, db.ple_norm_query, db.ple_norm_conv, db.ple_conv1d,
+                        d_ple_conv, d_res_hc,
+                        hc_cnt, hidden, cfg.ple.conv_kernel, cfg.ple.ngram_size,
+                        B, cfg.rms_eps, stream);
+                } else {
+                    for (uint32_t t = 0; t < B; t++) {
+                        cu::launch_ple_mix(d_ple_key + size_t(t) * hc_dim,
+                                           d_ple_val + size_t(t) * hidden,
+                                           db.ple_norm_key, db.ple_norm_query, db.ple_norm_conv, db.ple_conv1d,
+                                           d_ple_conv, d_res_hc + size_t(t) * hc_dim,
+                                           hc_cnt, hidden, cfg.ple.conv_kernel, cfg.ple.ngram_size,
+                                           cfg.rms_eps, stream);
+                        if (save_spec_snaps && t + 1 < B && t < 3) {
+                            CUDA_OK(cudaMemcpyAsync(d_ple_conv_snap[t], d_ple_conv,
+                                                    ple_conv_floats * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice, stream));
+                        }
                     }
                 }
                 ple_pending = false;
@@ -4053,7 +4231,7 @@ struct Qwen4CudaEngine::Impl {
                                 ch_tk += cnt;
                                 ch_tiles += (cnt + cu::kMoeWmmaTileM - 1u) / cu::kMoeWmmaTileM;
                             }
-                            if (ch_tk > kMaxBatch * kOffloadExps || ch_tiles > 512u) {
+                            if (ch_tk > max_batch * kOffloadExps || ch_tiles > 512u) {
                                 meta_ok = false;
                                 break;
                             }
@@ -5411,7 +5589,7 @@ bool Qwen4CudaEngine::save_full_session(const std::string& file_path) const {
         return bytes == 0 || std::fwrite(ptr, 1, bytes, f) == bytes;
     };
     void* pin_buf = impl_->h_cur;
-    const size_t pin_cap = size_t(Impl::kMaxBatch) * impl_->m.cfg.hidden * sizeof(float);
+    const size_t pin_cap = size_t(impl_->max_batch) * impl_->m.cfg.hidden * sizeof(float);
     auto dump_dev = [&](const void* d_src, size_t total_bytes) -> bool {
         const auto* src = static_cast<const uint8_t*>(d_src);
         size_t off = 0;
@@ -5522,7 +5700,7 @@ bool Qwen4CudaEngine::restore_full_session(const std::string& file_path) {
     std::fill(impl_->layer_prom_pending.begin(), impl_->layer_prom_pending.end(), false);
 
     void* pin_buf = impl_->h_cur;
-    const size_t pin_cap = size_t(Impl::kMaxBatch) * impl_->m.cfg.hidden * sizeof(float);
+    const size_t pin_cap = size_t(impl_->max_batch) * impl_->m.cfg.hidden * sizeof(float);
     auto load_dev = [&](void* d_dst, size_t total_bytes) -> bool {
         auto* dst = static_cast<uint8_t*>(d_dst);
         size_t off = 0;
@@ -5616,6 +5794,286 @@ bool Qwen4CudaEngine::restore_full_session(const std::string& file_path) {
     impl_->emb_copy_pending = false;
     impl_->ple_copy_pending = false;
     impl_->kv_direct_mirrored = (hdr.kv_direct_mirrored != 0);
+    impl_->token_history = std::move(toks);
+    impl_->rebuild_shortlist_from_history();
+    impl_->ngram_reset();
+    for (int i = 0; i < 4; i++) impl_->ple_prev[i] = hdr.ple_prev[i];
+    impl_->reset_kv_cache_tags();
+    CUDA_OK(cudaStreamSynchronize(impl_->stream));
+    return true;
+}
+
+size_t Qwen4CudaEngine::estimate_full_session_bytes() const {
+    const uint32_t cur_pos = impl_->pos;
+    if (cur_pos == 0u) return 0u;
+    const uint32_t pool_sz = impl_->m.cfg.sparse.indexer_compress;
+    const uint32_t n_pools = cur_pos / pool_sz;
+    const uint32_t tail_floats = pool_sz * impl_->m.cfg.sparse.indexer_head_dim;
+    const size_t n_lin = impl_->d_gdn_conv.size();
+    const size_t n_sp = impl_->n_sparse;
+
+    size_t total = sizeof(SessionFileHeader);
+    total += size_t(cur_pos) * sizeof(int32_t);
+    if (n_lin > 0u) {
+        total += n_lin * impl_->gdn_conv_floats * sizeof(float);
+        total += n_lin * impl_->gdn_S_floats * sizeof(float);
+    }
+    if (impl_->d_ple_conv && impl_->ple_conv_floats > 0u) {
+        total += size_t(impl_->ple_conv_floats) * sizeof(float);
+    }
+    if (n_sp > 0u) {
+        total += n_sp * size_t(tail_floats) * sizeof(float);
+        if (n_pools > 0u) {
+            total += n_sp * size_t(n_pools) * impl_->idx_pool_row_bytes;
+        }
+        total += n_sp * 2u * size_t(cur_pos) * impl_->kv_row_bytes;
+    }
+    return total;
+}
+
+bool Qwen4CudaEngine::save_full_session_mem(std::vector<uint8_t>& out_buf) const {
+    const uint32_t cur_pos = impl_->pos;
+    if (cur_pos == 0u || impl_->token_history.size() != cur_pos) return false;
+
+    const_cast<Impl*>(impl_.get())->flush_pending_promotes();
+    CUDA_OK(cudaStreamSynchronize(impl_->stream));
+    CUDA_OK(cudaStreamSynchronize(impl_->copy_stream));
+
+    const uint32_t pool_sz = impl_->m.cfg.sparse.indexer_compress;
+    const uint32_t n_pools = cur_pos / pool_sz;
+    const uint32_t tail_floats = pool_sz * impl_->m.cfg.sparse.indexer_head_dim;
+
+    SessionFileHeader hdr{};
+    hdr.magic = kSessionMagic;
+    hdr.version = 1;
+    hdr.pos = cur_pos;
+    hdr.n_lin = uint32_t(impl_->d_gdn_conv.size());
+    hdr.n_sparse = impl_->n_sparse;
+    hdr.n_pools = n_pools;
+    hdr.kv_row_bytes = uint32_t(impl_->kv_row_bytes);
+    hdr.idx_pool_row_bytes = uint32_t(impl_->idx_pool_row_bytes);
+    hdr.gdn_conv_floats = uint32_t(impl_->gdn_conv_floats);
+    hdr.gdn_S_floats = uint32_t(impl_->gdn_S_floats);
+    hdr.ple_conv_floats = impl_->d_ple_conv ? uint32_t(impl_->ple_conv_floats) : 0u;
+    hdr.tail_floats = tail_floats;
+    hdr.kv_direct_mirrored = impl_->kv_direct_mirrored ? 1u : 0u;
+    for (int i = 0; i < 4; i++) hdr.ple_prev[i] = impl_->ple_prev[i];
+
+    const size_t total = estimate_full_session_bytes();
+    out_buf.resize(total);
+    uint8_t* dst = out_buf.data();
+    size_t off = 0;
+
+    auto write_mem = [&](const void* src, size_t bytes) -> bool {
+        if (bytes == 0u) return true;
+        if (bytes > total - off) return false;
+        std::memcpy(dst + off, src, bytes);
+        off += bytes;
+        return true;
+    };
+    auto dump_dev_mem = [&](const void* d_src, size_t bytes) -> bool {
+        if (bytes == 0u) return true;
+        if (bytes > total - off) return false;
+        CUDA_OK(cudaMemcpy(dst + off, d_src, bytes, cudaMemcpyDeviceToHost));
+        off += bytes;
+        return true;
+    };
+
+    bool ok = write_mem(&hdr, sizeof(hdr));
+    if (ok) ok = write_mem(impl_->token_history.data(), size_t(cur_pos) * sizeof(int32_t));
+
+    if (ok && hdr.n_lin > 0u) {
+        for (uint32_t i = 0; i < hdr.n_lin && ok; i++) {
+            ok = dump_dev_mem(impl_->d_gdn_conv[i], impl_->gdn_conv_floats * sizeof(float));
+        }
+        for (uint32_t i = 0; i < hdr.n_lin && ok; i++) {
+            ok = dump_dev_mem(impl_->d_gdn_S[i], impl_->gdn_S_floats * sizeof(float));
+        }
+    }
+    if (ok && hdr.ple_conv_floats > 0u) {
+        ok = dump_dev_mem(impl_->d_ple_conv, size_t(hdr.ple_conv_floats) * sizeof(float));
+    }
+    if (ok && hdr.n_sparse > 0u) {
+        for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+            ok = dump_dev_mem(impl_->d_idx_raw_tail[sp], size_t(tail_floats) * sizeof(float));
+        }
+    }
+    if (ok && hdr.n_sparse > 0u && n_pools > 0u) {
+        const size_t pbytes = size_t(n_pools) * impl_->idx_pool_row_bytes;
+        for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+            ok = dump_dev_mem(impl_->d_idx_pool_q8[sp], pbytes);
+        }
+    }
+    if (ok && hdr.n_sparse > 0u) {
+        const size_t total_kv_b = size_t(cur_pos) * impl_->kv_row_bytes;
+        if (!impl_->kv_direct_mirrored) {
+            for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+                ok = dump_dev_mem(impl_->d_k_direct_q8[sp], total_kv_b);
+                if (!ok) break;
+                ok = dump_dev_mem(impl_->d_v_direct_q8[sp], total_kv_b);
+            }
+        } else {
+            const uint32_t n_pages = (cur_pos + Impl::kKvPageTokens - 1u) / Impl::kKvPageTokens;
+            for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+                for (uint32_t pg = 0; pg < n_pages && ok; pg++) {
+                    const uint32_t n_tok_pg = std::min<uint32_t>(
+                        Impl::kKvPageTokens, cur_pos - pg * Impl::kKvPageTokens);
+                    const size_t bytes = size_t(n_tok_pg) * impl_->kv_row_bytes;
+                    ok = impl_->ram_k_is_vram[sp][pg]
+                        ? dump_dev_mem(impl_->ram_k_dev_pages[sp][pg], bytes)
+                        : write_mem(impl_->ram_k_host_pages[sp][pg], bytes);
+                }
+                for (uint32_t pg = 0; pg < n_pages && ok; pg++) {
+                    const uint32_t n_tok_pg = std::min<uint32_t>(
+                        Impl::kKvPageTokens, cur_pos - pg * Impl::kKvPageTokens);
+                    const size_t bytes = size_t(n_tok_pg) * impl_->kv_row_bytes;
+                    ok = impl_->ram_k_is_vram[sp][pg]
+                        ? dump_dev_mem(impl_->ram_v_dev_pages[sp][pg], bytes)
+                        : write_mem(impl_->ram_v_host_pages[sp][pg], bytes);
+                }
+            }
+        }
+    }
+    return ok && (off == total);
+}
+
+bool Qwen4CudaEngine::restore_full_session_mem(const std::vector<uint8_t>& in_buf) {
+    if (in_buf.size() < sizeof(SessionFileHeader)) return false;
+    SessionFileHeader hdr{};
+    std::memcpy(&hdr, in_buf.data(), sizeof(hdr));
+    const uint32_t pool_sz = impl_->m.cfg.sparse.indexer_compress;
+    const uint32_t tail_floats = pool_sz * impl_->m.cfg.sparse.indexer_head_dim;
+    if (hdr.magic != kSessionMagic || hdr.version != 1 ||
+        hdr.pos == 0u || hdr.pos >= impl_->ecfg.max_ctx ||
+        hdr.n_lin != impl_->d_gdn_conv.size() ||
+        hdr.n_sparse != impl_->n_sparse ||
+        hdr.n_pools != (hdr.pos / pool_sz) ||
+        hdr.kv_row_bytes != impl_->kv_row_bytes ||
+        hdr.idx_pool_row_bytes != impl_->idx_pool_row_bytes ||
+        hdr.gdn_conv_floats != impl_->gdn_conv_floats ||
+        hdr.gdn_S_floats != impl_->gdn_S_floats ||
+        hdr.tail_floats != tail_floats ||
+        (hdr.ple_conv_floats > 0u &&
+         (!impl_->d_ple_conv || hdr.ple_conv_floats != impl_->ple_conv_floats))) {
+        return false;
+    }
+
+    size_t expected = sizeof(SessionFileHeader);
+    expected += size_t(hdr.pos) * sizeof(int32_t);
+    if (hdr.n_lin > 0u) {
+        expected += size_t(hdr.n_lin) * impl_->gdn_conv_floats * sizeof(float);
+        expected += size_t(hdr.n_lin) * impl_->gdn_S_floats * sizeof(float);
+    }
+    if (hdr.ple_conv_floats > 0u) {
+        expected += size_t(hdr.ple_conv_floats) * sizeof(float);
+    }
+    if (hdr.n_sparse > 0u) {
+        expected += size_t(hdr.n_sparse) * size_t(tail_floats) * sizeof(float);
+        if (hdr.n_pools > 0u) {
+            expected += size_t(hdr.n_sparse) * size_t(hdr.n_pools) * impl_->idx_pool_row_bytes;
+        }
+        expected += size_t(hdr.n_sparse) * 2u * size_t(hdr.pos) * impl_->kv_row_bytes;
+    }
+    if (in_buf.size() < expected) return false;
+
+    impl_->flush_pending_promotes();
+    CUDA_OK(cudaStreamSynchronize(impl_->stream));
+    CUDA_OK(cudaStreamSynchronize(impl_->copy_stream));
+    std::fill(impl_->layer_prom_pending.begin(), impl_->layer_prom_pending.end(), false);
+
+    const uint8_t* src = in_buf.data();
+    size_t off = sizeof(SessionFileHeader);
+    auto read_mem = [&](void* dst, size_t bytes) -> bool {
+        if (bytes == 0u) return true;
+        if (bytes > in_buf.size() - off) return false;
+        std::memcpy(dst, src + off, bytes);
+        off += bytes;
+        return true;
+    };
+    auto load_dev_mem = [&](void* d_dst, size_t bytes) -> bool {
+        if (bytes == 0u) return true;
+        if (bytes > in_buf.size() - off) return false;
+        CUDA_OK(cudaMemcpy(d_dst, src + off, bytes, cudaMemcpyHostToDevice));
+        off += bytes;
+        return true;
+    };
+
+    std::vector<int32_t> toks(hdr.pos);
+    bool ok = read_mem(toks.data(), size_t(hdr.pos) * sizeof(int32_t));
+
+    if (ok && hdr.n_lin > 0u) {
+        for (uint32_t i = 0; i < hdr.n_lin && ok; i++) {
+            ok = load_dev_mem(impl_->d_gdn_conv[i], impl_->gdn_conv_floats * sizeof(float));
+        }
+        for (uint32_t i = 0; i < hdr.n_lin && ok; i++) {
+            ok = load_dev_mem(impl_->d_gdn_S[i], impl_->gdn_S_floats * sizeof(float));
+        }
+    }
+    if (ok && hdr.ple_conv_floats > 0u && impl_->d_ple_conv) {
+        ok = load_dev_mem(impl_->d_ple_conv, size_t(hdr.ple_conv_floats) * sizeof(float));
+    }
+    if (ok && hdr.n_sparse > 0u) {
+        for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+            ok = load_dev_mem(impl_->d_idx_raw_tail[sp], size_t(tail_floats) * sizeof(float));
+        }
+    }
+    if (ok && hdr.n_sparse > 0u && hdr.n_pools > 0u) {
+        const size_t pbytes = size_t(hdr.n_pools) * impl_->idx_pool_row_bytes;
+        for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+            ok = load_dev_mem(impl_->d_idx_pool_q8[sp], pbytes);
+        }
+    }
+    if (ok && hdr.n_sparse > 0u) {
+        const size_t total_kv_b = size_t(hdr.pos) * impl_->kv_row_bytes;
+        if (!hdr.kv_direct_mirrored && hdr.pos <= impl_->gpu_kv_cap) {
+            for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+                ok = load_dev_mem(impl_->d_k_direct_q8[sp], total_kv_b);
+                if (!ok) break;
+                ok = load_dev_mem(impl_->d_v_direct_q8[sp], total_kv_b);
+            }
+        } else {
+            const uint32_t n_pages = (hdr.pos + Impl::kKvPageTokens - 1u) / Impl::kKvPageTokens;
+            for (uint32_t sp = 0; sp < hdr.n_sparse && ok; sp++) {
+                impl_->ensure_kv_pages_mapped(sp, hdr.pos - 1u);
+                for (uint32_t pg = 0; pg < n_pages && ok; pg++) {
+                    const uint32_t n_tok_pg = std::min<uint32_t>(
+                        Impl::kKvPageTokens, hdr.pos - pg * Impl::kKvPageTokens);
+                    const size_t bytes = size_t(n_tok_pg) * impl_->kv_row_bytes;
+                    ok = impl_->ram_k_is_vram[sp][pg]
+                        ? load_dev_mem(impl_->ram_k_dev_pages[sp][pg], bytes)
+                        : read_mem(impl_->ram_k_host_pages[sp][pg], bytes);
+                }
+                for (uint32_t pg = 0; pg < n_pages && ok; pg++) {
+                    const uint32_t n_tok_pg = std::min<uint32_t>(
+                        Impl::kKvPageTokens, hdr.pos - pg * Impl::kKvPageTokens);
+                    const size_t bytes = size_t(n_tok_pg) * impl_->kv_row_bytes;
+                    ok = impl_->ram_k_is_vram[sp][pg]
+                        ? load_dev_mem(impl_->ram_v_dev_pages[sp][pg], bytes)
+                        : read_mem(impl_->ram_v_host_pages[sp][pg], bytes);
+                }
+                if (ok && hdr.pos <= impl_->gpu_kv_cap) {
+                    if (impl_->ram_k_is_vram[sp][0]) {
+                        CUDA_OK(cudaMemcpy(impl_->d_k_direct_q8[sp], impl_->ram_k_dev_pages[sp][0],
+                                           total_kv_b, cudaMemcpyDeviceToDevice));
+                        CUDA_OK(cudaMemcpy(impl_->d_v_direct_q8[sp], impl_->ram_v_dev_pages[sp][0],
+                                           total_kv_b, cudaMemcpyDeviceToDevice));
+                    } else {
+                        CUDA_OK(cudaMemcpy(impl_->d_k_direct_q8[sp], impl_->ram_k_host_pages[sp][0],
+                                           total_kv_b, cudaMemcpyHostToDevice));
+                        CUDA_OK(cudaMemcpy(impl_->d_v_direct_q8[sp], impl_->ram_v_host_pages[sp][0],
+                                           total_kv_b, cudaMemcpyHostToDevice));
+                    }
+                }
+            }
+        }
+    }
+    if (!ok) return false;
+
+    impl_->pos = hdr.pos;
+    impl_->mtp_kv_count = 0;
+    impl_->emb_copy_pending = false;
+    impl_->ple_copy_pending = false;
+    impl_->kv_direct_mirrored = (hdr.kv_direct_mirrored != 0u);
     impl_->token_history = std::move(toks);
     impl_->rebuild_shortlist_from_history();
     impl_->ngram_reset();

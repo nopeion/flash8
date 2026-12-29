@@ -1,7 +1,7 @@
 // flash8_server <model.gguf> [--ctx 262144] [--port 8080] [--host 127.0.0.1]
 //               [--threads 12] [--alias qwen4-35b-a3b] [--no-think]
 //               [--headroom 830] [--cache-mib 0] [--mtp-depth 2]
-//               [--slots 8] [--session-dir <path>]
+//               [--slots 8] [--ram-slots-mib 0] [--session-dir <path>]
 //               [--moe-profile <path> | --no-moe-profile]
 #include "core/common.hpp"
 #include "model/cuda_engine.hpp"
@@ -54,6 +54,8 @@ static void usage() {
             "  --mtp-depth <n>      native blk.40 MTP draft depth 0..3 (default 2, 0=off)\n"
             "  --no-mtp             disable native blk.40 MTP speculative decoding\n"
             "  --slots <n>          concurrent cached conversation slots 1..32 (default 8)\n"
+            "  --ram-slots-mib <n>  in-RAM session slot budget MiB (0=auto, <0=disk only)\n"
+            "  --no-ram-slots       disable in-RAM session slots (disk/tmpfs only)\n"
             "  --session-dir <path> session snapshot directory (auto /dev/shm on Linux)\n"
             "  --moe-profile <path> persistent warm MoE cache profile file\n"
             "  --no-moe-profile     disable auto warm MoE cache profile load/save\n"
@@ -101,6 +103,10 @@ int main(int argc, char** argv) {
             if (n < 1) n = 1;
             if (n > 32) n = 32;
             scfg.max_chat_slots = size_t(n);
+        } else if (a == "--ram-slots-mib" && i + 1 < argc) {
+            scfg.ram_slot_budget_mib = int64_t(std::strtoll(argv[++i], nullptr, 10));
+        } else if (a == "--no-ram-slots") {
+            scfg.ram_slot_budget_mib = -1;
         } else if (a == "--session-dir" && i + 1 < argc) {
             scfg.session_dir = argv[++i];
         } else if (a == "--moe-profile" && i + 1 < argc) {

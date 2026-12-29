@@ -185,6 +185,12 @@ void launch_ple_mix(const float* d_key, const float* d_value,
                     float* d_conv_state, float* d_res_hc,
                     uint32_t hc, uint32_t hidden, uint32_t kern, uint32_t dil,
                     float eps, cudaStream_t stream);
+void launch_ple_mix_batch(const float* d_key, const float* d_value,
+                          const float* d_norm_key, const float* d_norm_query,
+                          const float* d_norm_conv, const float* d_conv1d,
+                          float* d_conv_state, float* d_res_hc,
+                          uint32_t hc, uint32_t hidden, uint32_t kern, uint32_t dil,
+                          uint32_t B, float eps, cudaStream_t stream);
 
 // Softmax + top-k router on GPU (n_experts=256, k=8).
 void launch_moe_route(const float* d_logits, uint32_t* d_top_idx, float* d_top_w,

@@ -23,6 +23,7 @@ struct ServerConfig {
     uint32_t max_ctx = 262144;
     bool enable_thinking = true;
     size_t max_chat_slots = 8;      // concurrent cached agent conversations (1..32)
+    int64_t ram_slot_budget_mib = 0; // 0 = auto, >0 = explicit MiB, <0 = disabled (disk only)
     std::string session_dir;        // directory for session slot snapshots (empty = auto)
     std::string moe_profile_path;   // optional persistent warm MoE cache profile path
     bool auto_moe_profile = true;   // auto-derive path in temp flash8_sessions dir when empty

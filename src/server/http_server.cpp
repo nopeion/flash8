@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -264,9 +266,37 @@ int64_t unix_now() {
 
 struct SavedSlot {
     std::string path;
+    std::vector<uint8_t> mem_blob;
     std::vector<int32_t> tokens;
     uint64_t last_used = 0;
 };
+
+size_t detect_auto_ram_slot_budget_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    const uint64_t avail_mib = ms.ullAvailPhys >> 20;
+    if (avail_mib < 16384u) return 0;
+    const uint64_t budget_mib = std::min<uint64_t>(8192u, (avail_mib - 8192u) / 2u);
+    return static_cast<size_t>(budget_mib) * 1024u * 1024u;
+#else
+    std::ifstream f("/proc/meminfo");
+    if (!f) return 0;
+    std::string line;
+    uint64_t avail_mib = 0;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            const uint64_t kb = static_cast<uint64_t>(std::strtoull(line.c_str() + 13, nullptr, 10));
+            avail_mib = kb / 1024u;
+            break;
+        }
+    }
+    if (avail_mib < 12288u) return 0;
+    const uint64_t budget_mib = std::min<uint64_t>(20480u, (avail_mib - 6144u) * 3u / 4u);
+    return static_cast<size_t>(budget_mib) * 1024u * 1024u;
+#endif
+}
 
 bool is_exact_prefix(const std::vector<int32_t>& prefix, const std::vector<int32_t>& full) {
     return !prefix.empty() && full.size() >= prefix.size() &&
@@ -341,6 +371,7 @@ struct HealthSnapshot {
     size_t cached_slots = 0;
     size_t sys_cache_tokens = 0;
     size_t learned_cache_tokens = 0;
+    size_t ram_cache_mib = 0;
     bool active_inference = false;
     size_t queued_requests = 0;
 };
@@ -351,6 +382,7 @@ struct ServerRuntime {
 
     // Immutable after startup (safe to read lock-free from any thread).
     size_t max_chat_slots = 8;
+    size_t ram_slot_budget_bytes = 0;
     uint32_t max_ctx = 0;
     bool mtp_enabled = false;
 
@@ -369,7 +401,7 @@ struct ServerRuntime {
     std::unordered_set<uint64_t> skipped_tickets;
     HealthSnapshot health;
 
-    // Engine, cache slots, and sampler state — strictly owned by the active FIFO ticket holder.
+    // Engine, cache slots, and sampler state; strictly owned by the active FIFO ticket holder.
     std::vector<float> logits;
     Sampler sampler{42};
     uint64_t req_seq = 0;
@@ -379,6 +411,7 @@ struct ServerRuntime {
     SavedSlot sys_slot;
     SavedSlot learned_slot;
     std::vector<SavedSlot> chat_slots;
+    size_t ram_slot_used_bytes = 0;
     uint64_t lru_clock = 0;
 
     void advance_ticket_locked() {
@@ -396,6 +429,68 @@ struct ServerRuntime {
         health.cached_slots = chat_slots.size();
         health.sys_cache_tokens = sys_slot.tokens.size();
         health.learned_cache_tokens = learned_slot.tokens.size();
+        health.ram_cache_mib = ram_slot_used_bytes / (1024u * 1024u);
+    }
+
+    bool save_slot(SavedSlot& slot, const Qwen4CudaEngine& engine,
+                   const char* kind_label, int slot_idx_or_neg1) {
+        const size_t old_bytes = slot.mem_blob.size();
+        if (old_bytes > 0) {
+            ram_slot_used_bytes = (ram_slot_used_bytes >= old_bytes)
+                ? (ram_slot_used_bytes - old_bytes) : 0u;
+            std::vector<uint8_t>().swap(slot.mem_blob);
+        }
+
+        const size_t est = engine.estimate_full_session_bytes();
+        const bool fits_ram = (ram_slot_budget_bytes > 0 && est > 0 &&
+                               est <= ram_slot_budget_bytes &&
+                               ram_slot_used_bytes <= ram_slot_budget_bytes - est);
+        Timer t_sv;
+        if (fits_ram && engine.save_full_session_mem(slot.mem_blob)) {
+            ram_slot_used_bytes += slot.mem_blob.size();
+            if (!slot.path.empty()) {
+                std::error_code rm_ec;
+                std::filesystem::remove(slot.path, rm_ec);
+            }
+            const double mib = double(slot.mem_blob.size()) / (1024.0 * 1024.0);
+            if (slot_idx_or_neg1 >= 0) {
+                printf("[cache] saved %s #%d (%u tokens, %.1f MiB) to RAM in %.0fms\n",
+                       kind_label, slot_idx_or_neg1, engine.pos(), mib, t_sv.ms());
+            } else {
+                printf("[cache] saved %s (%u tokens, %.1f MiB) to RAM in %.0fms\n",
+                       kind_label, engine.pos(), mib, t_sv.ms());
+            }
+            fflush(stdout);
+            return true;
+        }
+
+        std::vector<uint8_t>().swap(slot.mem_blob);
+        if (!slot.path.empty() && engine.save_full_session(slot.path)) {
+            if (slot_idx_or_neg1 >= 0) {
+                printf("[cache] saved %s #%d (%u tokens) to disk in %.0fms\n",
+                       kind_label, slot_idx_or_neg1, engine.pos(), t_sv.ms());
+            } else {
+                printf("[cache] saved %s (%u tokens) to disk in %.0fms\n",
+                       kind_label, engine.pos(), t_sv.ms());
+            }
+            fflush(stdout);
+            return true;
+        }
+
+        // Old RAM blob was already released, so clear metadata to stay consistent.
+        slot.tokens.clear();
+        slot.last_used = 0;
+        return false;
+    }
+
+    static bool restore_slot(const SavedSlot& slot, Qwen4CudaEngine& engine,
+                             const char*& out_medium) {
+        if (!slot.mem_blob.empty()) {
+            out_medium = "RAM";
+            return engine.restore_full_session_mem(slot.mem_blob);
+        }
+        out_medium = "disk";
+        return engine.restore_full_session(slot.path);
     }
 };
 
@@ -455,15 +550,16 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             hs.active_inference = rt.active_inference;
             hs.queued_requests = rt.waiting_count;
         }
-        char tail[448];
+        char tail[512];
         snprintf(tail, sizeof(tail),
-                 "\",\"max_ctx\":%u,\"moe_hit_rate\":%.1f,\"mtp_enabled\":%s,\"mtp_accept_rate\":%.1f,\"cached_slots\":%zu,\"sys_cache_tokens\":%zu,\"learned_cache_tokens\":%zu,\"active_inference\":%s,\"queued_requests\":%zu}",
+                 "\",\"max_ctx\":%u,\"moe_hit_rate\":%.1f,\"mtp_enabled\":%s,\"mtp_accept_rate\":%.1f,\"cached_slots\":%zu,\"sys_cache_tokens\":%zu,\"learned_cache_tokens\":%zu,\"ram_cache_mib\":%zu,\"active_inference\":%s,\"queued_requests\":%zu}",
                  rt.max_ctx, hs.moe_hit_rate,
                  rt.mtp_enabled ? "true" : "false", hs.mtp_accept_rate,
                  hs.cached_slots, hs.sys_cache_tokens, hs.learned_cache_tokens,
+                 hs.ram_cache_mib,
                  hs.active_inference ? "true" : "false", hs.queued_requests);
         std::string resp;
-        resp.reserve(512);
+        resp.reserve(576);
         resp += "{\"status\":\"ok\",\"model\":\"";
         resp += json_escape(cfg.model_alias);
         resp += tail;
@@ -760,14 +856,10 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                                 }
                             }
                             if (can_save) {
-                                Timer t_sv;
                                 engine.restore_snapshot(rt.prefix_snap);
-                                if (engine.save_full_session(rt.chat_slots[target_idx].path)) {
+                                if (rt.save_slot(rt.chat_slots[target_idx], engine, "chat slot", int(target_idx))) {
                                     rt.chat_slots[target_idx].tokens = rt.prefix_snap.tokens;
                                     rt.chat_slots[target_idx].last_used = ++rt.lru_clock;
-                                    printf("[cache] saved chat slot #%zu (%u tokens) to NVMe in %.0fms\n",
-                                           target_idx, rt.prefix_snap.pos, t_sv.ms());
-                                    fflush(stdout);
                                 }
                             }
                         }
@@ -775,12 +867,13 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
 
                     if (best_kind == SrcKind::ChatSlot) {
                         Timer t_rs;
-                        if (engine.restore_full_session(rt.chat_slots[best_slot_idx].path)) {
+                        const char* medium = "disk";
+                        if (ServerRuntime::restore_slot(rt.chat_slots[best_slot_idx], engine, medium)) {
                             reused_tokens = engine.pos();
                             rt.chat_slots[best_slot_idx].last_used = ++rt.lru_clock;
                             rt.prefix_snap = engine.save_snapshot();
-                            printf("[cache] restored chat slot #%zu (%u tokens) from NVMe in %.0fms\n",
-                                   best_slot_idx, reused_tokens, t_rs.ms());
+                            printf("[cache] restored chat slot #%zu (%u tokens) from %s in %.0fms\n",
+                                   best_slot_idx, reused_tokens, medium, t_rs.ms());
                             fflush(stdout);
                         } else {
                             engine.reset();
@@ -788,12 +881,13 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                         }
                     } else if (best_kind == SrcKind::LearnedSlot) {
                         Timer t_rs;
-                        if (engine.restore_full_session(rt.learned_slot.path)) {
+                        const char* medium = "disk";
+                        if (ServerRuntime::restore_slot(rt.learned_slot, engine, medium)) {
                             reused_tokens = engine.pos();
                             rt.learned_slot.last_used = ++rt.lru_clock;
                             rt.prefix_snap = engine.save_snapshot();
-                            printf("[cache] restored learned shared prefix (%u tokens) from NVMe in %.0fms\n",
-                                   reused_tokens, t_rs.ms());
+                            printf("[cache] restored learned shared prefix (%u tokens) from %s in %.0fms\n",
+                                   reused_tokens, medium, t_rs.ms());
                             fflush(stdout);
                         } else {
                             engine.reset();
@@ -801,12 +895,13 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                         }
                     } else if (best_kind == SrcKind::SysSlot) {
                         Timer t_rs;
-                        if (engine.restore_full_session(rt.sys_slot.path)) {
+                        const char* medium = "disk";
+                        if (ServerRuntime::restore_slot(rt.sys_slot, engine, medium)) {
                             reused_tokens = engine.pos();
                             rt.sys_slot.last_used = ++rt.lru_clock;
                             rt.prefix_snap = engine.save_snapshot();
-                            printf("[cache] restored shared system+tools prefix (%u tokens) from NVMe in %.0fms\n",
-                                   reused_tokens, t_rs.ms());
+                            printf("[cache] restored shared system+tools prefix (%u tokens) from %s in %.0fms\n",
+                                   reused_tokens, medium, t_rs.ms());
                             fflush(stdout);
                         } else {
                             engine.reset();
@@ -839,13 +934,9 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                         done_so_far += (engine.pos() - before_pos);
                     }
                     if (engine.pos() == sys_ids.size()) {
-                        Timer t_sv;
-                        if (engine.save_full_session(rt.sys_slot.path)) {
+                        if (rt.save_slot(rt.sys_slot, engine, "shared system+tools prefix", -1)) {
                             rt.sys_slot.tokens = sys_ids;
                             rt.sys_slot.last_used = ++rt.lru_clock;
-                            printf("[cache] saved shared system+tools prefix (%zu tokens) to NVMe in %.0fms\n",
-                                   sys_ids.size(), t_sv.ms());
-                            fflush(stdout);
                         }
                     }
                     if (is_client_disconnected(cli)) client_aborted = true;
@@ -860,13 +951,9 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     (void)engine.prefill(learned_target_ids, true, nullptr, cb_lrn, false);
                     done_so_far += (engine.pos() - before_pos);
                     if (engine.pos() == learned_target_ids.size()) {
-                        Timer t_sv;
-                        if (engine.save_full_session(rt.learned_slot.path)) {
+                        if (rt.save_slot(rt.learned_slot, engine, "learned shared prefix", -1)) {
                             rt.learned_slot.tokens = learned_target_ids;
                             rt.learned_slot.last_used = ++rt.lru_clock;
-                            printf("[cache] saved learned shared prefix (%zu tokens) to NVMe in %.0fms\n",
-                                   learned_target_ids.size(), t_sv.ms());
-                            fflush(stdout);
                         }
                     }
                     if (is_client_disconnected(cli)) client_aborted = true;
@@ -1285,6 +1372,15 @@ int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
 
     ServerRuntime rt;
     rt.max_chat_slots = std::clamp<size_t>(cfg.max_chat_slots, 1, 32);
+    if (cfg.ram_slot_budget_mib < 0) {
+        rt.ram_slot_budget_bytes = 0;
+    } else if (cfg.ram_slot_budget_mib > 0) {
+        const uint64_t max_mib = static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / (1024u * 1024u);
+        const uint64_t clamped_mib = std::min<uint64_t>(static_cast<uint64_t>(cfg.ram_slot_budget_mib), max_mib);
+        rt.ram_slot_budget_bytes = static_cast<size_t>(clamped_mib) * 1024u * 1024u;
+    } else {
+        rt.ram_slot_budget_bytes = detect_auto_ram_slot_budget_bytes();
+    }
     rt.max_ctx = engine.max_ctx();
     rt.mtp_enabled = engine.has_mtp();
     rt.logits.resize(model.cfg.vocab);
@@ -1292,10 +1388,15 @@ int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
     rt.learned_slot.path = (g_session_dir / (g_session_prefix + "learned.bin")).string();
     rt.update_health(engine.stats());
 
-    printf("[flash8-server] listening on http://%s:%u/v1 (model=%s, max_ctx=%u, slots=%zu, max_conns=%d, slot_dir=%s%s)\n",
+    std::string ram_info;
+    if (rt.ram_slot_budget_bytes > 0) {
+        ram_info = ", ram_slots=" + std::to_string(rt.ram_slot_budget_bytes / (1024u * 1024u)) + "MiB";
+    }
+    printf("[flash8-server] listening on http://%s:%u/v1 (model=%s, max_ctx=%u, slots=%zu, max_conns=%d, slot_dir=%s%s%s)\n",
            cfg.host.c_str(), cfg.port, cfg.model_alias.c_str(), cfg.max_ctx,
            rt.max_chat_slots, ServerRuntime::kMaxActiveConns,
            g_session_dir.string().c_str(),
+           ram_info.c_str(),
            cfg.moe_profile_path.empty() ? "" : ", moe_profile=on");
     fflush(stdout);
 
