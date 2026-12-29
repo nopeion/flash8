@@ -10,7 +10,8 @@ build/
 *.exp
 *.tmp
 
-# Local models & benchmark logs
+# Local models, personal scripts & benchmark logs
+local/
 models/
 bench_results/
 *.gguf
