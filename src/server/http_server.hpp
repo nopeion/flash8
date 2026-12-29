@@ -1,5 +1,5 @@
 #pragma once
-// Minimal zero-dependency OpenAI-compatible HTTP/1.1 + SSE server (Winsock2)
+// Minimal zero-dependency OpenAI-compatible HTTP/1.1 + SSE server (Winsock2 / POSIX sockets)
 // tailored for OpenAI-compatible coding agents and harnesses.
 //
 // Endpoints:
@@ -22,6 +22,11 @@ struct ServerConfig {
     std::string model_alias = "qwen4-35b-a3b";
     uint32_t max_ctx = 262144;
     bool enable_thinking = true;
+    size_t max_chat_slots = 8;      // concurrent cached agent conversations (1..32)
+    std::string session_dir;        // directory for session slot snapshots (empty = auto)
+    std::string moe_profile_path;   // optional persistent warm MoE cache profile path
+    bool auto_moe_profile = true;   // auto-derive path in temp flash8_sessions dir when empty
+    std::string api_key;            // optional Bearer API key (or F8_API_KEY env var)
 };
 
 // Blocking server loop (returns 0 on clean shutdown, non-zero on bind error).

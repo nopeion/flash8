@@ -1,7 +1,22 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <process.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #include "server/http_server.hpp"
 #include "core/common.hpp"
@@ -10,37 +25,80 @@
 #include "server/sampler.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <process.h>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
-
-#pragma comment(lib, "ws2_32.lib")
 
 namespace f8 {
 
 namespace {
 
-bool send_all(SOCKET s, const char* data, size_t len) {
+#ifdef _WIN32
+using SocketFd = SOCKET;
+constexpr SocketFd kInvalidSocket = INVALID_SOCKET;
+constexpr int kSocketError = SOCKET_ERROR;
+inline void close_socket(SocketFd s) { closesocket(s); }
+inline int last_sock_error() { return WSAGetLastError(); }
+inline int current_pid() { return _getpid(); }
+inline void set_socket_timeout(SocketFd s, int optname, uint32_t ms) {
+    DWORD v = ms;
+    setsockopt(s, SOL_SOCKET, optname, reinterpret_cast<const char*>(&v), sizeof(v));
+}
+inline bool sock_would_block() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+inline bool atomic_replace_file(const std::filesystem::path& tmp_p,
+                                const std::filesystem::path& dst_p) {
+    return MoveFileExW(tmp_p.c_str(), dst_p.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+#else
+using SocketFd = int;
+constexpr SocketFd kInvalidSocket = -1;
+constexpr int kSocketError = -1;
+inline void close_socket(SocketFd s) { close(s); }
+inline int last_sock_error() { return errno; }
+inline int current_pid() { return static_cast<int>(getpid()); }
+inline void set_socket_timeout(SocketFd s, int optname, uint32_t ms) {
+    timeval tv{};
+    tv.tv_sec = static_cast<time_t>(ms / 1000u);
+    tv.tv_usec = static_cast<suseconds_t>((ms % 1000u) * 1000u);
+    setsockopt(s, SOL_SOCKET, optname, &tv, sizeof(tv));
+}
+inline bool sock_would_block() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+inline bool atomic_replace_file(const std::filesystem::path& tmp_p,
+                                const std::filesystem::path& dst_p) {
+    return std::rename(tmp_p.c_str(), dst_p.c_str()) == 0;
+}
+#endif
+
+bool send_all(SocketFd s, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        int n = send(s, data + sent, int(std::min<size_t>(len - sent, 65536)), 0);
+#ifdef _WIN32
+        const int n = send(s, data + sent, int(std::min<size_t>(len - sent, 65536)), 0);
+#else
+        const ssize_t n = send(s, data + sent, std::min<size_t>(len - sent, 65536), MSG_NOSIGNAL);
+#endif
         if (n <= 0) return false;
         sent += size_t(n);
     }
     return true;
 }
 
-bool send_str(SOCKET s, const std::string& str) {
+bool send_str(SocketFd s, const std::string& str) {
     return send_all(s, str.data(), str.size());
 }
 
-void send_json(SOCKET s, int code, const char* status, const std::string& body) {
+void send_json(SocketFd s, int code, const char* status, const std::string& body) {
     std::ostringstream hdr;
     hdr << "HTTP/1.1 " << code << " " << status << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
@@ -53,11 +111,12 @@ void send_json(SOCKET s, int code, const char* status, const std::string& body) 
     send_str(s, body);
 }
 
-void send_sse_headers(SOCKET s) {
+void send_sse_headers(SocketFd s) {
     std::string hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\n"
+        "X-Accel-Buffering: no\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n\r\n";
     send_str(s, hdr);
@@ -66,16 +125,40 @@ void send_sse_headers(SOCKET s) {
 struct HttpRequest {
     std::string method;
     std::string path;
+    std::string authorization;
     std::string body;
 };
 
-bool read_http_request(SOCKET s, HttpRequest& req) {
+bool const_time_eq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+bool bearer_auth_ok(const std::string& auth_hdr, const std::string& expected_key) {
+    if (expected_key.empty()) return true;
+    if (auth_hdr.size() < 7) return false;
+    std::string pref = auth_hdr.substr(0, 7);
+    for (char& c : pref) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (pref != "bearer ") return false;
+    size_t b = 7;
+    while (b < auth_hdr.size() && (auth_hdr[b] == ' ' || auth_hdr[b] == '\t')) b++;
+    size_t e = auth_hdr.size();
+    while (e > b && (auth_hdr[e - 1] == ' ' || auth_hdr[e - 1] == '\t' ||
+                     auth_hdr[e - 1] == '\r' || auth_hdr[e - 1] == '\n')) e--;
+    return const_time_eq(auth_hdr.substr(b, e - b), expected_key);
+}
+
+bool read_http_request(SocketFd s, HttpRequest& req) {
     std::string buf;
     buf.reserve(4096);
     char tmp[8192];
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
-        int n = recv(s, tmp, sizeof(tmp), 0);
+        auto n = recv(s, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;
         buf.append(tmp, size_t(n));
         hdr_end = buf.find("\r\n\r\n");
@@ -107,6 +190,13 @@ bool read_http_request(SOCKET s, HttpRequest& req) {
             is_chunked = true;
         } else if (lower.rfind("expect:", 0) == 0 && lower.find("100-continue") != std::string::npos) {
             expect_100 = true;
+        } else if (lower.rfind("authorization:", 0) == 0) {
+            size_t b = 14;
+            while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) b++;
+            size_t e = line.size();
+            while (e > b && (line[e - 1] == '\r' || line[e - 1] == '\n' ||
+                             line[e - 1] == ' ' || line[e - 1] == '\t')) e--;
+            req.authorization = line.substr(b, e - b);
         }
     }
 
@@ -120,7 +210,7 @@ bool read_http_request(SOCKET s, HttpRequest& req) {
         size_t pos = 0;
         while (true) {
             while (raw_body.find("\r\n", pos) == std::string::npos) {
-                int n = recv(s, tmp, sizeof(tmp), 0);
+                auto n = recv(s, tmp, sizeof(tmp), 0);
                 if (n <= 0) return false;
                 raw_body.append(tmp, size_t(n));
             }
@@ -129,7 +219,7 @@ bool read_http_request(SOCKET s, HttpRequest& req) {
             pos = crlf + 2;
             if (chunk_sz == 0) break;
             while (raw_body.size() < pos + chunk_sz + 2) {
-                int n = recv(s, tmp, sizeof(tmp), 0);
+                auto n = recv(s, tmp, sizeof(tmp), 0);
                 if (n <= 0) return false;
                 raw_body.append(tmp, size_t(n));
             }
@@ -140,7 +230,7 @@ bool read_http_request(SOCKET s, HttpRequest& req) {
         req.body = std::move(raw_body);
         req.body.reserve(content_len);
         while (req.body.size() < content_len) {
-            int n = recv(s, tmp, sizeof(tmp), 0);
+            auto n = recv(s, tmp, sizeof(tmp), 0);
             if (n <= 0) return false;
             req.body.append(tmp, size_t(n));
         }
@@ -190,23 +280,6 @@ size_t common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_
     return i;
 }
 
-size_t find_ci(const std::string& hay, const char* needle, size_t start_pos) {
-    const size_t nlen = std::strlen(needle);
-    if (nlen == 0 || start_pos + nlen > hay.size()) return std::string::npos;
-    for (size_t i = start_pos; i + nlen <= hay.size(); i++) {
-        size_t j = 0;
-        for (; j < nlen; j++) {
-            unsigned char ca = static_cast<unsigned char>(hay[i + j]);
-            unsigned char cb = static_cast<unsigned char>(needle[j]);
-            if (ca >= 'A' && ca <= 'Z') ca = char(ca - 'A' + 'a');
-            if (cb >= 'A' && cb <= 'Z') cb = char(cb - 'A' + 'a');
-            if (ca != cb) break;
-        }
-        if (j == nlen) return i;
-    }
-    return std::string::npos;
-}
-
 std::string g_session_prefix;
 std::filesystem::path g_session_dir;
 
@@ -222,6 +295,7 @@ void cleanup_session_files() {
     }
 }
 
+#ifdef _WIN32
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_CLOSE_EVENT ||
         ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
@@ -229,623 +303,837 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     }
     return FALSE;
 }
+#else
+void posix_signal_handler(int /*sig*/) {
+    cleanup_session_files();
+    _exit(0);
+}
+#endif
 
-}  // namespace
-
-int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
-                      const ServerConfig& cfg) {
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        fprintf(stderr, "WSAStartup failed\n");
-        return 1;
+bool is_client_disconnected(SocketFd s) {
+    if (s == kInvalidSocket) return true;
+#ifndef _WIN32
+    if (s >= FD_SETSIZE) return false;
+#endif
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    timeval tv{};  // {0, 0} non-blocking poll
+#ifdef _WIN32
+    int r = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+    int r = select(s + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+    if (r == kSocketError) return true;
+    if (r == 0) return false;
+    char peek = 0;
+    auto n = recv(s, &peek, 1, MSG_PEEK);
+    if (n == 0) return true;  // orderly peer FIN
+    if (n == kSocketError) {
+        return !sock_would_block();
     }
+    return false;
+}
 
-    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (srv == INVALID_SOCKET) {
-        fprintf(stderr, "socket() failed\n");
-        WSACleanup();
-        return 1;
-    }
+struct HealthSnapshot {
+    double moe_hit_rate = 0.0;
+    double mtp_accept_rate = 0.0;
+    size_t cached_slots = 0;
+    size_t sys_cache_tokens = 0;
+    size_t learned_cache_tokens = 0;
+    bool active_inference = false;
+    size_t queued_requests = 0;
+};
 
-    int opt = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+struct ServerRuntime {
+    static constexpr size_t kMinSlotTokens = 256;
+    static constexpr int kMaxActiveConns = 64;
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(cfg.port);
-    inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr);
+    // Immutable after startup (safe to read lock-free from any thread).
+    size_t max_chat_slots = 8;
+    uint32_t max_ctx = 0;
+    bool mtp_enabled = false;
 
-    if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        fprintf(stderr, "bind(%s:%u) failed (err=%d)\n", cfg.host.c_str(), cfg.port, WSAGetLastError());
-        closesocket(srv);
-        WSACleanup();
-        return 1;
-    }
-    if (listen(srv, 16) == SOCKET_ERROR) {
-        fprintf(stderr, "listen() failed\n");
-        closesocket(srv);
-        WSACleanup();
-        return 1;
-    }
+    // Connection accounting + clean drain if accept loop ever exits.
+    std::atomic<int> active_conns{0};
+    std::mutex done_mtx;
+    std::condition_variable done_cv;
 
-    std::error_code dir_ec;
-    g_session_dir = std::filesystem::temp_directory_path(dir_ec) / "flash8_sessions";
-    std::filesystem::create_directories(g_session_dir, dir_ec);
-    g_session_prefix = "f8_pid" + std::to_string(_getpid()) + "_";
-    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    struct SessionCleanupGuard { ~SessionCleanupGuard() { cleanup_session_files(); } } session_guard;
+    // Strict FIFO inference scheduler + instant non-blocking /health snapshot.
+    std::mutex queue_mtx;
+    std::condition_variable queue_cv;
+    uint64_t next_ticket = 0;
+    uint64_t serving_ticket = 0;
+    size_t waiting_count = 0;
+    bool active_inference = false;
+    std::unordered_set<uint64_t> skipped_tickets;
+    HealthSnapshot health;
 
-    constexpr size_t kMaxChatSlots = 4;
-    constexpr size_t kMinSlotTokens = 256;
+    // Engine, cache slots, and sampler state — strictly owned by the active FIFO ticket holder.
+    std::vector<float> logits;
+    Sampler sampler{42};
+    uint64_t req_seq = 0;
+    uint64_t completed_reqs = 0;
+    uint64_t last_moe_save_req = 0;
+    StateSnapshot prefix_snap;
     SavedSlot sys_slot;
-    sys_slot.path = (g_session_dir / (g_session_prefix + "sys.bin")).string();
     SavedSlot learned_slot;
-    learned_slot.path = (g_session_dir / (g_session_prefix + "learned.bin")).string();
     std::vector<SavedSlot> chat_slots;
     uint64_t lru_clock = 0;
 
-    printf("[flash8-server] listening on http://%s:%u/v1 (model=%s, max_ctx=%u, nvme_slots=%zu)\n",
-           cfg.host.c_str(), cfg.port, cfg.model_alias.c_str(), cfg.max_ctx, kMaxChatSlots);
-    fflush(stdout);
-
-    std::vector<float> logits(model.cfg.vocab);
-    Sampler sampler(42);
-    uint64_t req_seq = 0;
-    // Multi-turn agent prefix snapshot: saves exact GDN+PLE+indexer state right BEFORE
-    // `<think>` so Turn N+1 of the active 256K session skips 99%+ of prefill with 0 disk I/O!
-    StateSnapshot prefix_snap;
-
-    while (true) {
-        SOCKET cli = accept(srv, nullptr, nullptr);
-        if (cli == INVALID_SOCKET) continue;
-
-        HttpRequest req;
-        if (!read_http_request(cli, req)) {
-            closesocket(cli);
-            continue;
+    void advance_ticket_locked() {
+        serving_ticket++;
+        while (skipped_tickets.erase(serving_ticket) > 0) {
+            serving_ticket++;
         }
+        queue_cv.notify_all();
+    }
 
-        if (req.method == "OPTIONS") {
-            send_json(cli, 200, "OK", "{}");
-            closesocket(cli);
-            continue;
+    void update_health(const EngineStats& est) {
+        std::lock_guard<std::mutex> lk(queue_mtx);
+        health.moe_hit_rate = est.hit_rate();
+        health.mtp_accept_rate = est.mtp_accept_rate();
+        health.cached_slots = chat_slots.size();
+        health.sys_cache_tokens = sys_slot.tokens.size();
+        health.learned_cache_tokens = learned_slot.tokens.size();
+    }
+};
+
+void maybe_save_moe_profile(ServerRuntime& rt, Qwen4CudaEngine& engine,
+                            const ServerConfig& cfg, const EngineStats& est) {
+    if (cfg.moe_profile_path.empty()) return;
+    const uint64_t total_moe = est.moe_hits + est.moe_misses;
+    const bool first_warm = (rt.last_moe_save_req == 0 && total_moe >= 2000);
+    const bool periodic = (rt.last_moe_save_req > 0 &&
+                           (rt.completed_reqs - rt.last_moe_save_req) >= 4);
+    if (!first_warm && !periodic) return;
+
+    const std::filesystem::path dst_p(cfg.moe_profile_path);
+    if (dst_p.has_parent_path()) {
+        std::error_code dir_ec;
+        std::filesystem::create_directories(dst_p.parent_path(), dir_ec);
+    }
+    const std::filesystem::path tmp_p(cfg.moe_profile_path + ".tmp");
+    Timer t_mp;
+    if (engine.save_moe_profile(tmp_p.string())) {
+        if (atomic_replace_file(tmp_p, dst_p)) {
+            rt.last_moe_save_req = rt.completed_reqs;
+            printf("[cache] saved warm MoE profile (%llu reqs, hit=%.1f%%) in %.0fms\n",
+                   static_cast<unsigned long long>(rt.completed_reqs),
+                   est.hit_rate(), t_mp.ms());
+            fflush(stdout);
+        } else {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_p, rm_ec);
         }
+    } else {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_p, rm_ec);
+    }
+}
 
-        if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
-            auto s = engine.stats();
-            char buf[448];
-            snprintf(buf, sizeof(buf),
-                     "{\"status\":\"ok\",\"model\":\"%s\",\"max_ctx\":%u,\"moe_hit_rate\":%.1f,\"mtp_enabled\":%s,\"mtp_accept_rate\":%.1f,\"cached_slots\":%zu,\"sys_cache_tokens\":%zu,\"learned_cache_tokens\":%zu}",
-                     cfg.model_alias.c_str(), engine.max_ctx(), s.hit_rate(),
-                     engine.has_mtp() ? "true" : "false", s.mtp_accept_rate(),
-                     chat_slots.size(), sys_slot.tokens.size(), learned_slot.tokens.size());
-            send_json(cli, 200, "OK", buf);
-            closesocket(cli);
-            continue;
+void handle_client(ServerRuntime& rt, const Qwen4Model& model,
+                   Qwen4CudaEngine& engine, const ServerConfig& cfg, SocketFd cli) {
+    // Guard against stalled idle clients while reading headers/body.
+    set_socket_timeout(cli, SO_RCVTIMEO, 15000);
+
+    HttpRequest req;
+    if (!read_http_request(cli, req)) return;
+
+    set_socket_timeout(cli, SO_RCVTIMEO, 0);
+
+    if (req.method == "OPTIONS") {
+        send_json(cli, 200, "OK", "{}");
+        return;
+    }
+
+    if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
+        HealthSnapshot hs;
+        {
+            std::lock_guard<std::mutex> lk(rt.queue_mtx);
+            hs = rt.health;
+            hs.active_inference = rt.active_inference;
+            hs.queued_requests = rt.waiting_count;
         }
+        char tail[448];
+        snprintf(tail, sizeof(tail),
+                 "\",\"max_ctx\":%u,\"moe_hit_rate\":%.1f,\"mtp_enabled\":%s,\"mtp_accept_rate\":%.1f,\"cached_slots\":%zu,\"sys_cache_tokens\":%zu,\"learned_cache_tokens\":%zu,\"active_inference\":%s,\"queued_requests\":%zu}",
+                 rt.max_ctx, hs.moe_hit_rate,
+                 rt.mtp_enabled ? "true" : "false", hs.mtp_accept_rate,
+                 hs.cached_slots, hs.sys_cache_tokens, hs.learned_cache_tokens,
+                 hs.active_inference ? "true" : "false", hs.queued_requests);
+        std::string resp;
+        resp.reserve(512);
+        resp += "{\"status\":\"ok\",\"model\":\"";
+        resp += json_escape(cfg.model_alias);
+        resp += tail;
+        send_json(cli, 200, "OK", resp);
+        return;
+    }
 
-        if (req.method == "GET" && req.path == "/v1/models") {
-            std::ostringstream os;
-            os << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(cfg.model_alias)
-               << "\",\"object\":\"model\",\"created\":" << unix_now()
-               << ",\"owned_by\":\"flash8\",\"context_length\":" << engine.max_ctx() << "}]}";
-            send_json(cli, 200, "OK", os.str());
-            closesocket(cli);
-            continue;
-        }
+    if (!cfg.api_key.empty() && !bearer_auth_ok(req.authorization, cfg.api_key)) {
+        send_json(cli, 401, "Unauthorized",
+                  "{\"error\":{\"message\":\"invalid or missing API key\",\"type\":\"authentication_error\"}}");
+        return;
+    }
 
-        if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/completion")) {
-            try {
-                auto body = json::parse(req.body);
-                const bool is_chat = (req.path == "/v1/chat/completions");
-                const bool stream_out = is_chat && body.find("stream") && body.find("stream")->b;
+    if (req.method == "GET" && req.path == "/v1/models") {
+        std::ostringstream os;
+        os << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(cfg.model_alias)
+           << "\",\"object\":\"model\",\"created\":" << unix_now()
+           << ",\"owned_by\":\"flash8\",\"context_length\":" << rt.max_ctx << "}]}";
+        send_json(cli, 200, "OK", os.str());
+        return;
+    }
 
-                auto is_num = [](const json::Value* v) {
-                    return v && (v->kind == json::Value::Kind::Int || v->kind == json::Value::Kind::Double);
+    if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/completion")) {
+        bool sent_sse_hdr = false;
+        try {
+            // ---- Parallel phase: JSON parse, chat template, and BPE encode (no GPU lock!) ----
+            auto body = json::parse(req.body);
+            const bool is_chat = (req.path == "/v1/chat/completions");
+            const bool stream_out = is_chat && body.find("stream") && body.find("stream")->b;
+
+            auto is_num = [](const json::Value* v) {
+                return v && (v->kind == json::Value::Kind::Int || v->kind == json::Value::Kind::Double);
+            };
+            bool has_temp = false;
+            bool has_pres = false;
+            SampleParams sp;
+            if (const auto* t = body.find("temperature"); is_num(t)) {
+                sp.temperature = float(t->as_double());
+                has_temp = true;
+            }
+            if (const auto* tp = body.find("top_p"); is_num(tp))
+                sp.top_p = float(tp->as_double());
+            if (const auto* tk = body.find("top_k"); is_num(tk))
+                sp.top_k = int32_t(tk->as_int());
+            if (const auto* mp = body.find("min_p"); is_num(mp))
+                sp.min_p = float(mp->as_double());
+            if (const auto* pp = body.find("presence_penalty"); is_num(pp)) {
+                sp.presence_penalty = float(pp->as_double());
+                has_pres = true;
+            }
+
+            bool has_max_tokens = false;
+            int max_tokens = 16384;
+            if (const auto* mt = body.find("max_tokens"); is_num(mt)) {
+                max_tokens = int(mt->as_int());
+                has_max_tokens = true;
+            } else if (const auto* mt2 = body.find("max_completion_tokens"); is_num(mt2)) {
+                max_tokens = int(mt2->as_int());
+                has_max_tokens = true;
+            } else if (const auto* np = body.find("n_predict"); is_num(np)) {
+                max_tokens = int(np->as_int());
+                has_max_tokens = true;
+            }
+
+            const std::string effort = resolve_qwen4_effort(body, cfg.enable_thinking);
+            const bool thinking = (effort != "off");
+            bool preserve_thinking = true;
+            if (const auto* pt = body.find("preserve_thinking"); pt && pt->kind == json::Value::Kind::Bool) {
+                preserve_thinking = pt->b;
+            }
+
+            // Healthy thinking defaults only when the client omits sampling params.
+            if (is_chat && !has_temp && thinking) {
+                sp.temperature = 0.6f;
+                if (!has_pres) sp.presence_penalty = 0.5f;
+            }
+
+            bool reuse_prefix = true;
+            if (const auto* cp = body.find("cache_prompt"); cp && cp->kind == json::Value::Kind::Bool) {
+                reuse_prefix = cp->b;
+            }
+
+            std::vector<std::string> stop_seqs;
+            if (const auto* stp = body.find("stop")) {
+                if (stp->kind == json::Value::Kind::String && !stp->s.empty()) {
+                    stop_seqs.push_back(stp->s);
+                } else if (stp->kind == json::Value::Kind::Array) {
+                    for (const auto& sv : stp->arr) {
+                        if (sv.kind == json::Value::Kind::String && !sv.s.empty())
+                            stop_seqs.push_back(sv.s);
+                    }
+                }
+            }
+
+            // Pre-tokenize outside the FIFO inference lock using Qwen4's segmented
+            // anti-injection encoder (control delimiters allow_special=true, all user/
+            // code/tool/reasoning/schema payloads allow_special=false, zero double-encode).
+            bool split_ok = false;
+            std::vector<int32_t> base_ids;
+            std::vector<int32_t> tail_ids;
+            std::vector<int32_t> sys_ids;
+            std::vector<int32_t> learned_target_ids;
+            std::vector<int32_t> prompt_ids;
+
+            if (is_chat) {
+                EncodedChatPrompt enc = encode_qwen4_chat(model.tokenizer, body, effort, preserve_thinking);
+                prompt_ids = enc.base_ids;
+                prompt_ids.insert(prompt_ids.end(), enc.tail_ids.begin(), enc.tail_ids.end());
+                if (reuse_prefix && !enc.base_ids.empty() && !enc.tail_ids.empty()) {
+                    split_ok = true;
+                    base_ids = std::move(enc.base_ids);
+                    tail_ids = std::move(enc.tail_ids);
+                    if (enc.sys_ids.size() >= ServerRuntime::kMinSlotTokens) {
+                        sys_ids = std::move(enc.sys_ids);
+                    }
+                    learned_target_ids = std::move(enc.learned_target_ids);
+                }
+            } else {
+                const std::string prompt = body.find("prompt") ? body.find("prompt")->s : "";
+                prompt_ids = model.tokenizer.encode(prompt, true);
+            }
+            if (prompt_ids.empty()) prompt_ids.push_back(model.tokenizer.eos_id);
+            if (!has_max_tokens && prompt_ids.size() + 1 < size_t(rt.max_ctx)) {
+                const size_t headroom = size_t(rt.max_ctx) - prompt_ids.size() - 1;
+                max_tokens = int(std::min<size_t>(size_t(max_tokens), std::max<size_t>(1, headroom)));
+            }
+
+            // ---- Strict FIFO ticket acquisition (abort immediately if client disconnects) ----
+            uint64_t my_ticket = 0;
+            {
+                std::unique_lock<std::mutex> lk(rt.queue_mtx);
+                my_ticket = rt.next_ticket++;
+                rt.waiting_count++;
+                bool aborted_in_queue = false;
+                while (rt.serving_ticket != my_ticket) {
+                    rt.queue_cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                        return rt.serving_ticket == my_ticket;
+                    });
+                    if (rt.serving_ticket == my_ticket) break;
+                    lk.unlock();
+                    const bool disc = is_client_disconnected(cli);
+                    lk.lock();
+                    if (disc) {
+                        aborted_in_queue = true;
+                        break;
+                    }
+                }
+                rt.waiting_count--;
+                if (aborted_in_queue) {
+                    if (rt.serving_ticket == my_ticket) {
+                        rt.advance_ticket_locked();
+                    } else {
+                        rt.skipped_tickets.insert(my_ticket);
+                    }
+                    return;
+                }
+                rt.active_inference = true;
+            }
+
+            struct TurnGuard {
+                ServerRuntime& rt;
+                ~TurnGuard() {
+                    std::lock_guard<std::mutex> lk(rt.queue_mtx);
+                    rt.active_inference = false;
+                    rt.advance_ticket_locked();
+                }
+            } turn_guard{rt};
+
+            if (is_client_disconnected(cli)) return;
+
+            // ---- Exclusive FIFO inference phase ----
+            const bool greedy_fast = (sp.temperature <= 0.0f && sp.presence_penalty == 0.0f);
+            const uint64_t cur_req_id = ++rt.req_seq;
+            uint32_t reused_tokens = 0;
+            Timer t_pp;
+            int32_t tok = -1;
+            bool client_aborted = false;
+
+            auto make_progress_cb = [&](size_t base_offset, size_t total_new_all,
+                                        Timer& pp_timer, double& last_log_ms) {
+                return [&, base_offset, total_new_all](size_t done_stage, size_t /*stage_tot*/) {
+                    if (total_new_all < 256) return;
+                    const size_t done_all = std::min(total_new_all, base_offset + done_stage);
+                    const double elapsed_ms = pp_timer.ms();
+                    if (done_all < total_new_all && (elapsed_ms - last_log_ms) < 800.0) return;
+                    last_log_ms = elapsed_ms;
+                    const double tps = done_all * 1000.0 / std::max(elapsed_ms, 0.1);
+                    const double eta_s = (done_all < total_new_all)
+                        ? double(total_new_all - done_all) / std::max(tps, 0.1)
+                        : 0.0;
+                    printf("  [req #%llu prefill] %zu / %zu (%.0f%%) @ %.1f tok/s | elapsed %.1fs | ETA %.1fs\n",
+                           (unsigned long long)cur_req_id, done_all, total_new_all,
+                           100.0 * double(done_all) / double(total_new_all),
+                           tps, elapsed_ms / 1000.0, eta_s);
+                    fflush(stdout);
                 };
-                SampleParams sp;
-                if (const auto* t = body.find("temperature"); is_num(t))
-                    sp.temperature = float(t->as_double());
-                if (const auto* tp = body.find("top_p"); is_num(tp))
-                    sp.top_p = float(tp->as_double());
-                if (const auto* tk = body.find("top_k"); is_num(tk))
-                    sp.top_k = int32_t(tk->as_int());
-                if (const auto* mp = body.find("min_p"); is_num(mp))
-                    sp.min_p = float(mp->as_double());
-                if (const auto* pp = body.find("presence_penalty"); is_num(pp))
-                    sp.presence_penalty = float(pp->as_double());
+            };
 
-                int max_tokens = 2048;
-                if (const auto* mt = body.find("max_tokens"); is_num(mt))
-                    max_tokens = int(mt->as_int());
-                else if (const auto* mt2 = body.find("max_completion_tokens"); is_num(mt2))
-                    max_tokens = int(mt2->as_int());
-                else if (const auto* np = body.find("n_predict"); is_num(np))
-                    max_tokens = int(np->as_int());
+            if (split_ok) {
+                // 1. Find longest exact prefix match across:
+                //    LIVE -> RAM prefix_snap -> NVMe chat_slots -> NVMe learned_slot -> NVMe sys_slot
+                enum class SrcKind { None, Live, RamSnap, ChatSlot, LearnedSlot, SysSlot };
+                SrcKind best_kind = SrcKind::None;
+                size_t best_len = 0;
+                size_t best_slot_idx = 0;
 
-                bool thinking = cfg.enable_thinking;
-                if (const auto* re = body.find("reasoning_effort"); re && re->kind == json::Value::Kind::String) {
-                    if (re->s == "none" || re->s == "off") thinking = false;
-                    else if (!re->s.empty()) thinking = true;
+                const auto& live_toks = engine.token_history();
+                if (is_exact_prefix(live_toks, base_ids) && live_toks.size() > best_len) {
+                    best_kind = SrcKind::Live;
+                    best_len = live_toks.size();
                 }
-                if (const auto* et = body.find("enable_thinking"); et && et->kind == json::Value::Kind::Bool) {
-                    thinking = et->b;
+                if (is_exact_prefix(rt.prefix_snap.tokens, base_ids) && rt.prefix_snap.tokens.size() > best_len) {
+                    best_kind = SrcKind::RamSnap;
+                    best_len = rt.prefix_snap.tokens.size();
+                }
+                for (size_t si = 0; si < rt.chat_slots.size(); si++) {
+                    if (is_exact_prefix(rt.chat_slots[si].tokens, base_ids) &&
+                        rt.chat_slots[si].tokens.size() > best_len) {
+                        best_kind = SrcKind::ChatSlot;
+                        best_len = rt.chat_slots[si].tokens.size();
+                        best_slot_idx = si;
+                    }
+                }
+                if (is_exact_prefix(rt.learned_slot.tokens, base_ids) && rt.learned_slot.tokens.size() > best_len) {
+                    best_kind = SrcKind::LearnedSlot;
+                    best_len = rt.learned_slot.tokens.size();
+                }
+                if (is_exact_prefix(rt.sys_slot.tokens, base_ids) && rt.sys_slot.tokens.size() > best_len) {
+                    best_kind = SrcKind::SysSlot;
+                    best_len = rt.sys_slot.tokens.size();
                 }
 
-                std::string prompt;
-                if (is_chat) {
-                    prompt = render_qwen4_chat(body, thinking);
+                // Auto-learn shared harness prefix: if base_ids shares a much longer common
+                // prefix with any existing chat than best_len (e.g., identical workspace
+                // injections diverging only at a timestamp), checkpoint that exact prefix!
+                size_t best_lcp = 0;
+                if (!rt.prefix_snap.tokens.empty()) {
+                    best_lcp = std::max(best_lcp, common_prefix_len(rt.prefix_snap.tokens, base_ids));
+                }
+                for (const auto& cs : rt.chat_slots) {
+                    best_lcp = std::max(best_lcp, common_prefix_len(cs.tokens, base_ids));
+                }
+                const size_t min_learn = std::max(best_len, sys_ids.size()) + 512;
+                if (best_lcp >= min_learn && best_lcp < base_ids.size() &&
+                    best_lcp > learned_target_ids.size()) {
+                    learned_target_ids.assign(base_ids.begin(), base_ids.begin() + best_lcp);
+                }
+
+                // 2. Apply best cache source (preserving current active chat to NVMe on switch!)
+                if (best_kind == SrcKind::Live) {
+                    reused_tokens = uint32_t(best_len);
+                } else if (best_kind == SrcKind::RamSnap) {
+                    engine.restore_snapshot(rt.prefix_snap);
+                    reused_tokens = rt.prefix_snap.pos;
                 } else {
-                    prompt = body.find("prompt") ? body.find("prompt")->s : "";
-                }
-
-                auto prompt_ids = model.tokenizer.encode(prompt);
-                if (prompt_ids.empty()) prompt_ids.push_back(model.tokenizer.eos_id);
-
-                bool reuse_prefix = true;
-                if (const auto* cp = body.find("cache_prompt"); cp && cp->kind == json::Value::Kind::Bool) {
-                    reuse_prefix = cp->b;
-                }
-
-                std::vector<std::string> stop_seqs;
-                if (const auto* stp = body.find("stop")) {
-                    if (stp->kind == json::Value::Kind::String && !stp->s.empty()) {
-                        stop_seqs.push_back(stp->s);
-                    } else if (stp->kind == json::Value::Kind::Array) {
-                        for (const auto& sv : stp->arr) {
-                            if (sv.kind == json::Value::Kind::String && !sv.s.empty())
-                                stop_seqs.push_back(sv.s);
+                    // Switching away from current active chat -> persist active chat to NVMe LRU slot!
+                    if (rt.prefix_snap.pos >= ServerRuntime::kMinSlotTokens) {
+                        bool already_saved = (rt.sys_slot.tokens == rt.prefix_snap.tokens) ||
+                                             (rt.learned_slot.tokens == rt.prefix_snap.tokens);
+                        for (const auto& cs : rt.chat_slots) {
+                            if (cs.tokens == rt.prefix_snap.tokens) { already_saved = true; break; }
                         }
-                    }
-                }
-
-                const bool greedy_fast = (sp.temperature <= 0.0f && sp.presence_penalty == 0.0f);
-                const uint64_t cur_req_id = req_seq + 1;
-                uint32_t reused_tokens = 0;
-                Timer t_pp;
-                int32_t tok = -1;
-
-                auto make_progress_cb = [&](size_t base_offset, size_t total_new_all,
-                                            Timer& pp_timer, double& last_log_ms) {
-                    return [&, base_offset, total_new_all](size_t done_stage, size_t /*stage_tot*/) {
-                        if (total_new_all < 256) return;
-                        const size_t done_all = std::min(total_new_all, base_offset + done_stage);
-                        const double elapsed_ms = pp_timer.ms();
-                        if (done_all < total_new_all && (elapsed_ms - last_log_ms) < 800.0) return;
-                        last_log_ms = elapsed_ms;
-                        const double tps = done_all * 1000.0 / std::max(elapsed_ms, 0.1);
-                        const double eta_s = (done_all < total_new_all)
-                            ? double(total_new_all - done_all) / std::max(tps, 0.1)
-                            : 0.0;
-                        printf("  [req #%llu prefill] %zu / %zu (%.0f%%) @ %.1f tok/s | elapsed %.1fs | ETA %.1fs\n",
-                               (unsigned long long)cur_req_id, done_all, total_new_all,
-                               100.0 * double(done_all) / double(total_new_all),
-                               tps, elapsed_ms / 1000.0, eta_s);
-                        fflush(stdout);
-                    };
-                };
-
-                if (reuse_prefix && is_chat) {
-                    // Split right after the atomic `<|im_start|>` special token before the final
-                    // `assistant\n<think>` suffix! Ending base_str on `<|im_start|>` (special token
-                    // 248045) guarantees ZERO BPE merges with subsequent `\n`, `<tool_call>`, or `<think>`!
-                    const std::string marker = "<|im_start|>assistant\n";
-                    const size_t atomic_len = 12;  // strlen("<|im_start|>")
-                    size_t mpos = prompt.rfind(marker);
-                    if (mpos != std::string::npos && mpos + atomic_len < prompt.size()) {
-                        std::string base_str = prompt.substr(0, mpos + atomic_len);
-                        std::string tail_str = prompt.substr(mpos + atomic_len);
-                        auto base_ids = model.tokenizer.encode(base_str);
-                        auto tail_ids = model.tokenizer.encode(tail_str);
-
-                        // Detect leading `<|im_start|>system\n...<|im_end|>\n` (system + tools block)
-                        std::vector<int32_t> sys_ids;
-                        size_t sys_end_char = 0;
-                        const std::string sys_open = "<|im_start|>system\n";
-                        const std::string sys_close = "<|im_end|>\n";
-                        if (base_str.rfind(sys_open, 0) == 0) {
-                            size_t send_p = base_str.find(sys_close);
-                            if (send_p != std::string::npos) {
-                                sys_end_char = send_p + sys_close.size();
-                                auto cand_sys = model.tokenizer.encode(base_str.substr(0, sys_end_char));
-                                if (cand_sys.size() >= kMinSlotTokens && is_exact_prefix(cand_sys, base_ids)) {
-                                    sys_ids = std::move(cand_sys);
+                        if (!already_saved) {
+                            const size_t protected_idx = (best_kind == SrcKind::ChatSlot)
+                                ? best_slot_idx : size_t(-1);
+                            size_t target_idx = rt.chat_slots.size();
+                            // Prefer updating an existing slot of the same chat (NEVER overwrite protected_idx!)
+                            for (size_t si = 0; si < rt.chat_slots.size(); si++) {
+                                if (si == protected_idx) continue;
+                                if (is_exact_prefix(rt.chat_slots[si].tokens, rt.prefix_snap.tokens)) {
+                                    target_idx = si;
+                                    break;
                                 }
                             }
-                        }
-
-                        // Proactive static injected-context detection (e.g. coding harnesses inject
-                        // AGENTS.md + runtime-context + skill-catalog BEFORE volatile time-context!)
-                        std::vector<int32_t> learned_target_ids;
-                        if (sys_end_char > 0 && base_str.size() > sys_end_char + 512) {
-                            size_t tpos = std::string::npos;
-                            for (const char* pat : {"time-context", "time_context", "current local time", "current time:", "current date:"}) {
-                                size_t p = find_ci(base_str, pat, sys_end_char);
-                                if (p != std::string::npos && (tpos == std::string::npos || p < tpos)) tpos = p;
-                            }
-                            if (tpos != std::string::npos && tpos > sys_end_char + 256) {
-                                // Walk back to the start of the enclosing tag or newline for a clean boundary
-                                size_t cut = tpos;
-                                size_t nl = base_str.rfind('\n', tpos);
-                                if (nl != std::string::npos && nl > sys_end_char) cut = nl + 1;
-                                auto cand_l = model.tokenizer.encode(base_str.substr(0, cut));
-                                if (cand_l.size() >= sys_ids.size() + 256 && is_exact_prefix(cand_l, base_ids)) {
-                                    learned_target_ids = std::move(cand_l);
-                                }
-                            }
-                        }
-
-                        if (!base_ids.empty() && !tail_ids.empty()) {
-                            // 1. Find longest exact prefix match across:
-                            //    LIVE -> RAM prefix_snap -> NVMe chat_slots -> NVMe learned_slot -> NVMe sys_slot
-                            enum class SrcKind { None, Live, RamSnap, ChatSlot, LearnedSlot, SysSlot };
-                            SrcKind best_kind = SrcKind::None;
-                            size_t best_len = 0;
-                            size_t best_slot_idx = 0;
-
-                            const auto& live_toks = engine.token_history();
-                            if (is_exact_prefix(live_toks, base_ids) && live_toks.size() > best_len) {
-                                best_kind = SrcKind::Live;
-                                best_len = live_toks.size();
-                            }
-                            if (is_exact_prefix(prefix_snap.tokens, base_ids) && prefix_snap.tokens.size() > best_len) {
-                                best_kind = SrcKind::RamSnap;
-                                best_len = prefix_snap.tokens.size();
-                            }
-                            for (size_t si = 0; si < chat_slots.size(); si++) {
-                                if (is_exact_prefix(chat_slots[si].tokens, base_ids) &&
-                                    chat_slots[si].tokens.size() > best_len) {
-                                    best_kind = SrcKind::ChatSlot;
-                                    best_len = chat_slots[si].tokens.size();
-                                    best_slot_idx = si;
-                                }
-                            }
-                            if (is_exact_prefix(learned_slot.tokens, base_ids) && learned_slot.tokens.size() > best_len) {
-                                best_kind = SrcKind::LearnedSlot;
-                                best_len = learned_slot.tokens.size();
-                            }
-                            if (is_exact_prefix(sys_slot.tokens, base_ids) && sys_slot.tokens.size() > best_len) {
-                                best_kind = SrcKind::SysSlot;
-                                best_len = sys_slot.tokens.size();
-                            }
-
-                            // Auto-learn shared harness prefix: if base_ids shares a much longer common
-                            // prefix with any existing chat than best_len (e.g., identical workspace
-                            // injections diverging only at a timestamp), checkpoint that exact prefix!
-                            size_t best_lcp = 0;
-                            if (!prefix_snap.tokens.empty()) {
-                                best_lcp = std::max(best_lcp, common_prefix_len(prefix_snap.tokens, base_ids));
-                            }
-                            for (const auto& cs : chat_slots) {
-                                best_lcp = std::max(best_lcp, common_prefix_len(cs.tokens, base_ids));
-                            }
-                            const size_t min_learn = std::max(best_len, sys_ids.size()) + 512;
-                            if (best_lcp >= min_learn && best_lcp < base_ids.size() &&
-                                best_lcp > learned_target_ids.size()) {
-                                learned_target_ids.assign(base_ids.begin(), base_ids.begin() + best_lcp);
-                            }
-
-                            // 2. Apply best cache source (preserving current active chat to NVMe on switch!)
-                            if (best_kind == SrcKind::Live) {
-                                reused_tokens = uint32_t(best_len);
-                            } else if (best_kind == SrcKind::RamSnap) {
-                                engine.restore_snapshot(prefix_snap);
-                                reused_tokens = prefix_snap.pos;
-                            } else {
-                                // Switching away from current active chat -> persist active chat to NVMe LRU slot!
-                                if (prefix_snap.pos >= kMinSlotTokens) {
-                                    bool already_saved = (sys_slot.tokens == prefix_snap.tokens) ||
-                                                         (learned_slot.tokens == prefix_snap.tokens);
-                                    for (const auto& cs : chat_slots) {
-                                        if (cs.tokens == prefix_snap.tokens) { already_saved = true; break; }
-                                    }
-                                    if (!already_saved) {
-                                        const size_t protected_idx = (best_kind == SrcKind::ChatSlot)
-                                            ? best_slot_idx : size_t(-1);
-                                        size_t target_idx = chat_slots.size();
-                                        // Prefer updating an existing slot of the same chat (NEVER overwrite protected_idx!)
-                                        for (size_t si = 0; si < chat_slots.size(); si++) {
-                                            if (si == protected_idx) continue;
-                                            if (is_exact_prefix(chat_slots[si].tokens, prefix_snap.tokens)) {
-                                                target_idx = si;
-                                                break;
-                                            }
-                                        }
-                                        if (target_idx == chat_slots.size()) {
-                                            if (chat_slots.size() < kMaxChatSlots) {
-                                                SavedSlot ns;
-                                                ns.path = (g_session_dir / (g_session_prefix + "slot_" +
-                                                                            std::to_string(chat_slots.size()) + ".bin")).string();
-                                                chat_slots.push_back(std::move(ns));
-                                            } else {
-                                                target_idx = (protected_idx == 0) ? 1 : 0;
-                                                for (size_t si = 0; si < chat_slots.size(); si++) {
-                                                    if (si == protected_idx) continue;
-                                                    if (chat_slots[si].last_used < chat_slots[target_idx].last_used) {
-                                                        target_idx = si;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Timer t_sv;
-                                        engine.restore_snapshot(prefix_snap);
-                                        if (engine.save_full_session(chat_slots[target_idx].path)) {
-                                            chat_slots[target_idx].tokens = prefix_snap.tokens;
-                                            chat_slots[target_idx].last_used = ++lru_clock;
-                                            printf("[cache] saved chat slot #%zu (%u tokens) to NVMe in %.0fms\n",
-                                                   target_idx, prefix_snap.pos, t_sv.ms());
-                                            fflush(stdout);
-                                        }
-                                    }
-                                }
-
-                                if (best_kind == SrcKind::ChatSlot) {
-                                    Timer t_rs;
-                                    if (engine.restore_full_session(chat_slots[best_slot_idx].path)) {
-                                        reused_tokens = engine.pos();
-                                        chat_slots[best_slot_idx].last_used = ++lru_clock;
-                                        prefix_snap = engine.save_snapshot();
-                                        printf("[cache] restored chat slot #%zu (%u tokens) from NVMe in %.0fms\n",
-                                               best_slot_idx, reused_tokens, t_rs.ms());
-                                        fflush(stdout);
-                                    } else {
-                                        engine.reset();
-                                        prefix_snap = {};
-                                    }
-                                } else if (best_kind == SrcKind::LearnedSlot) {
-                                    Timer t_rs;
-                                    if (engine.restore_full_session(learned_slot.path)) {
-                                        reused_tokens = engine.pos();
-                                        learned_slot.last_used = ++lru_clock;
-                                        prefix_snap = engine.save_snapshot();
-                                        printf("[cache] restored learned shared prefix (%u tokens) from NVMe in %.0fms\n",
-                                               reused_tokens, t_rs.ms());
-                                        fflush(stdout);
-                                    } else {
-                                        engine.reset();
-                                        prefix_snap = {};
-                                    }
-                                } else if (best_kind == SrcKind::SysSlot) {
-                                    Timer t_rs;
-                                    if (engine.restore_full_session(sys_slot.path)) {
-                                        reused_tokens = engine.pos();
-                                        sys_slot.last_used = ++lru_clock;
-                                        prefix_snap = engine.save_snapshot();
-                                        printf("[cache] restored shared system+tools prefix (%u tokens) from NVMe in %.0fms\n",
-                                               reused_tokens, t_rs.ms());
-                                        fflush(stdout);
-                                    } else {
-                                        engine.reset();
-                                        prefix_snap = {};
-                                    }
+                            bool can_save = true;
+                            if (target_idx == rt.chat_slots.size()) {
+                                if (rt.chat_slots.size() < rt.max_chat_slots) {
+                                    SavedSlot ns;
+                                    ns.path = (g_session_dir / (g_session_prefix + "slot_" +
+                                                                std::to_string(rt.chat_slots.size()) + ".bin")).string();
+                                    rt.chat_slots.push_back(std::move(ns));
                                 } else {
-                                    engine.reset();
-                                    prefix_snap = {};
-                                }
-                            }
-
-                            const size_t total_new_all = (base_ids.size() - std::min<size_t>(reused_tokens, base_ids.size())) +
-                                                         tail_ids.size();
-                            if (total_new_all >= 256) {
-                                printf("[req #%llu] prefilling %zu new tokens (prompt=%zu, cached=%u)...\n",
-                                       (unsigned long long)cur_req_id, total_new_all,
-                                       base_ids.size() + tail_ids.size(), reused_tokens);
-                                fflush(stdout);
-                            }
-
-                            double last_log_ms = 0.0;
-                            size_t done_so_far = 0;
-
-                            // 3. Auto-checkpoint shared system+tools prefix to NVMe once!
-                            if (!sys_ids.empty() && sys_slot.tokens != sys_ids) {
-                                if (engine.pos() < sys_ids.size()) {
-                                    const size_t before_pos = engine.pos();
-                                    auto cb_sys = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                                    (void)engine.prefill(sys_ids, true, nullptr, cb_sys, false);
-                                    done_so_far += (engine.pos() - before_pos);
-                                }
-                                if (engine.pos() == sys_ids.size()) {
-                                    Timer t_sv;
-                                    if (engine.save_full_session(sys_slot.path)) {
-                                        sys_slot.tokens = sys_ids;
-                                        sys_slot.last_used = ++lru_clock;
-                                        printf("[cache] saved shared system+tools prefix (%zu tokens) to NVMe in %.0fms\n",
-                                               sys_ids.size(), t_sv.ms());
-                                        fflush(stdout);
+                                    target_idx = (protected_idx == 0) ? 1 : 0;
+                                    if (target_idx >= rt.chat_slots.size()) {
+                                        can_save = false;
+                                    } else {
+                                        for (size_t si = 0; si < rt.chat_slots.size(); si++) {
+                                            if (si == protected_idx) continue;
+                                            if (rt.chat_slots[si].last_used < rt.chat_slots[target_idx].last_used) {
+                                                target_idx = si;
+                                            }
+                                        }
                                     }
                                 }
                             }
-
-                            // 3b. Auto-checkpoint learned static workspace prefix (AGENTS.md + skills before time-context)!
-                            if (!learned_target_ids.empty() && learned_slot.tokens != learned_target_ids &&
-                                learned_target_ids.size() > engine.pos()) {
-                                const size_t before_pos = engine.pos();
-                                auto cb_lrn = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                                (void)engine.prefill(learned_target_ids, true, nullptr, cb_lrn, false);
-                                done_so_far += (engine.pos() - before_pos);
-                                if (engine.pos() == learned_target_ids.size()) {
-                                    Timer t_sv;
-                                    if (engine.save_full_session(learned_slot.path)) {
-                                        learned_slot.tokens = learned_target_ids;
-                                        learned_slot.last_used = ++lru_clock;
-                                        printf("[cache] saved learned shared prefix (%zu tokens) to NVMe in %.0fms\n",
-                                               learned_target_ids.size(), t_sv.ms());
-                                        fflush(stdout);
-                                    }
+                            if (can_save) {
+                                Timer t_sv;
+                                engine.restore_snapshot(rt.prefix_snap);
+                                if (engine.save_full_session(rt.chat_slots[target_idx].path)) {
+                                    rt.chat_slots[target_idx].tokens = rt.prefix_snap.tokens;
+                                    rt.chat_slots[target_idx].last_used = ++rt.lru_clock;
+                                    printf("[cache] saved chat slot #%zu (%u tokens) to NVMe in %.0fms\n",
+                                           target_idx, rt.prefix_snap.pos, t_sv.ms());
+                                    fflush(stdout);
                                 }
                             }
-
-                            // 4. Prefill remaining uncached delta of base_ids (no logits needed yet!)
-                            if (base_ids.size() > engine.pos()) {
-                                const size_t before_pos = engine.pos();
-                                auto cb_base = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                                (void)engine.prefill(base_ids, true, nullptr, cb_base, false);
-                                done_so_far += (engine.pos() - before_pos);
-                            }
-                            if (base_ids.size() >= 24) {
-                                prefix_snap = engine.save_snapshot();
-                            }
-
-                            // 5. Prefill tiny `assistant\n<think>` tail and compute first output token logits!
-                            prompt_ids = base_ids;
-                            prompt_ids.insert(prompt_ids.end(), tail_ids.begin(), tail_ids.end());
-                            auto cb_tail = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
-                            tok = engine.prefill(prompt_ids, true, greedy_fast ? nullptr : logits.data(), cb_tail, true);
-                        }
-                    }
-                }
-                if (tok < 0) {
-                    if (prompt_ids.size() >= 256) {
-                        printf("[req #%llu] prefilling %zu tokens...\n",
-                               (unsigned long long)cur_req_id, prompt_ids.size());
-                        fflush(stdout);
-                    }
-                    double last_log_ms = 0.0;
-                    auto cb_raw = make_progress_cb(0, prompt_ids.size(), t_pp, last_log_ms);
-                    tok = engine.prefill(prompt_ids, reuse_prefix, greedy_fast ? nullptr : logits.data(), cb_raw, true);
-                }
-                if (!greedy_fast) tok = sampler.sample(logits.data(), model.cfg.vocab, sp);
-                const double pp_ms = t_pp.ms();
-
-                const std::string cid = "chatcmpl-f8-" + std::to_string(++req_seq);
-                const int64_t created = unix_now();
-                const int32_t eos_id = model.tokenizer.eos_id;
-                const int32_t eot_id = 248044;  // <|endoftext|>
-                const int32_t think_end_id = 248069;  // </think>
-
-                if (stream_out) send_sse_headers(cli);
-
-                std::vector<int32_t> gen_ids;
-                std::unordered_map<int32_t, uint32_t> seen;
-                bool in_think = is_chat && thinking;
-                bool in_tool_call = false;
-                std::string full_gen;
-                std::string utf8_pending;
-                bool client_alive = true;
-
-                auto emit_one_token = [&](int32_t tk) -> bool {
-                    if (tk == eos_id || tk == eot_id || engine.pos() >= engine.max_ctx() - 1) return false;
-                    if (int(gen_ids.size()) >= max_tokens) return false;
-                    gen_ids.push_back(tk);
-                    seen[tk]++;
-                    std::string piece = model.tokenizer.decode({tk});
-                    full_gen += piece;
-
-                    // Check custom stop sequences
-                    for (const auto& ss : stop_seqs) {
-                        if (full_gen.size() >= ss.size() &&
-                            full_gen.compare(full_gen.size() - ss.size(), ss.size(), ss) == 0) {
-                            full_gen.resize(full_gen.size() - ss.size());
-                            return false;
                         }
                     }
 
-                    if (stream_out && client_alive) {
-                        if (tk == think_end_id && in_think) {
+                    if (best_kind == SrcKind::ChatSlot) {
+                        Timer t_rs;
+                        if (engine.restore_full_session(rt.chat_slots[best_slot_idx].path)) {
+                            reused_tokens = engine.pos();
+                            rt.chat_slots[best_slot_idx].last_used = ++rt.lru_clock;
+                            rt.prefix_snap = engine.save_snapshot();
+                            printf("[cache] restored chat slot #%zu (%u tokens) from NVMe in %.0fms\n",
+                                   best_slot_idx, reused_tokens, t_rs.ms());
+                            fflush(stdout);
+                        } else {
+                            engine.reset();
+                            rt.prefix_snap = {};
+                        }
+                    } else if (best_kind == SrcKind::LearnedSlot) {
+                        Timer t_rs;
+                        if (engine.restore_full_session(rt.learned_slot.path)) {
+                            reused_tokens = engine.pos();
+                            rt.learned_slot.last_used = ++rt.lru_clock;
+                            rt.prefix_snap = engine.save_snapshot();
+                            printf("[cache] restored learned shared prefix (%u tokens) from NVMe in %.0fms\n",
+                                   reused_tokens, t_rs.ms());
+                            fflush(stdout);
+                        } else {
+                            engine.reset();
+                            rt.prefix_snap = {};
+                        }
+                    } else if (best_kind == SrcKind::SysSlot) {
+                        Timer t_rs;
+                        if (engine.restore_full_session(rt.sys_slot.path)) {
+                            reused_tokens = engine.pos();
+                            rt.sys_slot.last_used = ++rt.lru_clock;
+                            rt.prefix_snap = engine.save_snapshot();
+                            printf("[cache] restored shared system+tools prefix (%u tokens) from NVMe in %.0fms\n",
+                                   reused_tokens, t_rs.ms());
+                            fflush(stdout);
+                        } else {
+                            engine.reset();
+                            rt.prefix_snap = {};
+                        }
+                    } else {
+                        engine.reset();
+                        rt.prefix_snap = {};
+                    }
+                }
+
+                const size_t total_new_all = (base_ids.size() - std::min<size_t>(reused_tokens, base_ids.size())) +
+                                             tail_ids.size();
+                if (total_new_all >= 256) {
+                    printf("[req #%llu] prefilling %zu new tokens (prompt=%zu, cached=%u)...\n",
+                           (unsigned long long)cur_req_id, total_new_all,
+                           base_ids.size() + tail_ids.size(), reused_tokens);
+                    fflush(stdout);
+                }
+
+                double last_log_ms = 0.0;
+                size_t done_so_far = 0;
+
+                // 3. Auto-checkpoint shared system+tools prefix to NVMe once!
+                if (!sys_ids.empty() && rt.sys_slot.tokens != sys_ids) {
+                    if (engine.pos() < sys_ids.size()) {
+                        const size_t before_pos = engine.pos();
+                        auto cb_sys = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
+                        (void)engine.prefill(sys_ids, true, nullptr, cb_sys, false);
+                        done_so_far += (engine.pos() - before_pos);
+                    }
+                    if (engine.pos() == sys_ids.size()) {
+                        Timer t_sv;
+                        if (engine.save_full_session(rt.sys_slot.path)) {
+                            rt.sys_slot.tokens = sys_ids;
+                            rt.sys_slot.last_used = ++rt.lru_clock;
+                            printf("[cache] saved shared system+tools prefix (%zu tokens) to NVMe in %.0fms\n",
+                                   sys_ids.size(), t_sv.ms());
+                            fflush(stdout);
+                        }
+                    }
+                    if (is_client_disconnected(cli)) client_aborted = true;
+                }
+
+                // 3b. Auto-checkpoint learned static workspace prefix (AGENTS.md + skills before time-context)!
+                if (!client_aborted && !learned_target_ids.empty() &&
+                    rt.learned_slot.tokens != learned_target_ids &&
+                    learned_target_ids.size() > engine.pos()) {
+                    const size_t before_pos = engine.pos();
+                    auto cb_lrn = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
+                    (void)engine.prefill(learned_target_ids, true, nullptr, cb_lrn, false);
+                    done_so_far += (engine.pos() - before_pos);
+                    if (engine.pos() == learned_target_ids.size()) {
+                        Timer t_sv;
+                        if (engine.save_full_session(rt.learned_slot.path)) {
+                            rt.learned_slot.tokens = learned_target_ids;
+                            rt.learned_slot.last_used = ++rt.lru_clock;
+                            printf("[cache] saved learned shared prefix (%zu tokens) to NVMe in %.0fms\n",
+                                   learned_target_ids.size(), t_sv.ms());
+                            fflush(stdout);
+                        }
+                    }
+                    if (is_client_disconnected(cli)) client_aborted = true;
+                }
+
+                // 4. Prefill remaining uncached delta of base_ids (no logits needed yet!)
+                if (!client_aborted) {
+                    if (base_ids.size() > engine.pos()) {
+                        const size_t before_pos = engine.pos();
+                        auto cb_base = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
+                        (void)engine.prefill(base_ids, true, nullptr, cb_base, false);
+                        done_so_far += (engine.pos() - before_pos);
+                    }
+                    if (base_ids.size() >= 24) {
+                        rt.prefix_snap = engine.save_snapshot();
+                    }
+                    if (is_client_disconnected(cli)) client_aborted = true;
+                }
+
+                // 5. Prefill tiny `assistant\n<think>` tail and compute first output token logits!
+                if (!client_aborted) {
+                    auto cb_tail = make_progress_cb(done_so_far, total_new_all, t_pp, last_log_ms);
+                    tok = engine.prefill(prompt_ids, true, greedy_fast ? nullptr : rt.logits.data(), cb_tail, true);
+                }
+            }
+            if (!client_aborted && tok < 0) {
+                if (prompt_ids.size() >= 256) {
+                    printf("[req #%llu] prefilling %zu tokens...\n",
+                           (unsigned long long)cur_req_id, prompt_ids.size());
+                    fflush(stdout);
+                }
+                double last_log_ms = 0.0;
+                auto cb_raw = make_progress_cb(0, prompt_ids.size(), t_pp, last_log_ms);
+                tok = engine.prefill(prompt_ids, reuse_prefix, greedy_fast ? nullptr : rt.logits.data(), cb_raw, true);
+            }
+            if (!client_aborted && is_client_disconnected(cli)) {
+                client_aborted = true;
+            }
+            if (client_aborted) {
+                const auto est = engine.stats();
+                rt.update_health(est);
+                printf("[req #%llu] aborted during prefill (client disconnected)\n",
+                       (unsigned long long)cur_req_id);
+                fflush(stdout);
+                rt.completed_reqs++;
+                maybe_save_moe_profile(rt, engine, cfg, est);
+                return;
+            }
+
+            if (!greedy_fast) tok = rt.sampler.sample(rt.logits.data(), model.cfg.vocab, sp);
+            const double pp_ms = t_pp.ms();
+
+            const std::string cid = "chatcmpl-f8-" + std::to_string(cur_req_id);
+            const int64_t created = unix_now();
+            const int32_t eos_id = model.tokenizer.eos_id;
+            const int32_t eot_id = 248044;              // <|endoftext|>
+            const int32_t tool_call_start_id = 248058;  // <tool_call>
+            const int32_t think_end_id = 248069;        // </think>
+
+            if (stream_out) {
+                send_sse_headers(cli);
+                sent_sse_hdr = true;
+            }
+
+            std::vector<int32_t> gen_ids;
+            std::vector<int32_t> single_tok(1);
+            const size_t reserve_toks = (max_tokens > 0) ? size_t(std::min(max_tokens, 2048)) : 0u;
+            gen_ids.reserve(reserve_toks);
+            std::unordered_map<int32_t, uint32_t> seen;
+            bool in_think = is_chat && (effort != "off");
+            bool in_tool_call = false;
+            bool hit_eos_or_stop = false;
+            std::string full_gen;
+            full_gen.reserve(reserve_toks * 4);
+            std::string utf8_pending;
+            std::string sse_buf;
+            std::string sse_prefix;
+            if (stream_out) {
+                sse_buf.reserve(512);
+                sse_prefix.reserve(192);
+                sse_prefix += "data: {\"id\":\"";
+                sse_prefix += cid;
+                sse_prefix += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+                sse_prefix += std::to_string(created);
+                sse_prefix += ",\"model\":\"";
+                sse_prefix += json_escape(cfg.model_alias);
+                sse_prefix += "\",\"choices\":[{\"index\":0,\"delta\":{";
+            }
+            bool client_alive = true;
+            if (stream_out) {
+                sse_buf.clear();
+                sse_buf += sse_prefix;
+                sse_buf += "\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                if (!send_str(cli, sse_buf)) {
+                    client_alive = false;
+                    client_aborted = true;
+                }
+            }
+
+            auto flush_utf8_sse = [&]() -> bool {
+                const size_t ok_len = valid_utf8_prefix(utf8_pending);
+                if (ok_len == 0) return true;
+                sse_buf.clear();
+                sse_buf += sse_prefix;
+                sse_buf += in_think ? "\"reasoning_content\":\"" : "\"content\":\"";
+                if (ok_len == utf8_pending.size()) {
+                    sse_buf += json_escape(utf8_pending);
+                    utf8_pending.clear();
+                } else {
+                    sse_buf += json_escape(utf8_pending.substr(0, ok_len));
+                    utf8_pending.erase(0, ok_len);
+                }
+                sse_buf += "\"},\"finish_reason\":null}]}\n\n";
+                if (!send_str(cli, sse_buf)) {
+                    client_alive = false;
+                    client_aborted = true;
+                    return false;
+                }
+                return true;
+            };
+
+            auto emit_one_token = [&](int32_t tk) -> bool {
+                if (tk == eos_id || tk == eot_id) {
+                    hit_eos_or_stop = true;
+                    return false;
+                }
+                if (engine.pos() >= engine.max_ctx() - 1) return false;
+                if (int(gen_ids.size()) >= max_tokens) return false;
+                gen_ids.push_back(tk);
+                // Never penalize special control tokens (<|im_end|>, </think>, <tool_call>, etc.).
+                if (tk >= 0 && tk < 248044) seen[tk]++;
+                single_tok[0] = tk;
+                std::string piece = model.tokenizer.decode(single_tok);
+                full_gen += piece;
+
+                // Check custom stop sequences
+                for (const auto& ss : stop_seqs) {
+                    if (full_gen.size() >= ss.size() &&
+                        full_gen.compare(full_gen.size() - ss.size(), ss.size(), ss) == 0) {
+                        full_gen.resize(full_gen.size() - ss.size());
+                        hit_eos_or_stop = true;
+                        return false;
+                    }
+                }
+
+                if (stream_out && client_alive) {
+                    if (tk == think_end_id && in_think) {
+                        if (!flush_utf8_sse()) return false;
+                        utf8_pending.clear();
+                        in_think = false;
+                    } else if (in_tool_call) {
+                        // buffer tool_calls until end of generation
+                    } else {
+                        const size_t tc_p = (tk == tool_call_start_id) ? 0 : piece.find("<tool_call>");
+                        if (tk == tool_call_start_id || tc_p != std::string::npos) {
+                            if (tc_p != std::string::npos && tc_p > 0) {
+                                utf8_pending.append(piece, 0, tc_p);
+                            }
+                            if (!flush_utf8_sse()) return false;
                             utf8_pending.clear();
-                            in_think = false;
-                        } else if (piece.find("<tool_call>") != std::string::npos || in_tool_call) {
-                            utf8_pending.clear();
-                            in_tool_call = true;  // buffer tool_calls until end of generation
+                            in_tool_call = true;
                         } else if (!piece.empty()) {
                             utf8_pending += piece;
-                            const size_t ok_len = valid_utf8_prefix(utf8_pending);
-                            if (ok_len > 0) {
-                                std::string ready = utf8_pending.substr(0, ok_len);
-                                utf8_pending.erase(0, ok_len);
-                                std::ostringstream ev;
-                                ev << "data: {\"id\":\"" << cid << "\",\"object\":\"chat.completion.chunk\",\"created\":"
-                                   << created << ",\"model\":\"" << json_escape(cfg.model_alias)
-                                   << "\",\"choices\":[{\"index\":0,\"delta\":{";
-                                if (in_think) ev << "\"reasoning_content\":\"" << json_escape(ready) << "\"";
-                                else ev << "\"content\":\"" << json_escape(ready) << "\"";
-                                ev << "},\"finish_reason\":null}]}\n\n";
-                                if (!send_str(cli, ev.str())) {
-                                    client_alive = false;
-                                    return false;
-                                }
-                            }
+                            if (!flush_utf8_sse()) return false;
                         }
-                    }
-                    return true;
-                };
-
-                Timer t_tg;
-                if (emit_one_token(tok)) {
-                    while (int(gen_ids.size()) < max_tokens && client_alive) {
-                        const uint32_t rem = uint32_t(max_tokens - int(gen_ids.size()));
-                        std::vector<int32_t> batch_out;
-                        if (engine.has_mtp() && rem >= 2) {
-                            if (greedy_fast) {
-                                batch_out = engine.forward_speculative_greedy(tok, std::min<uint32_t>(3u, rem));
-                            } else if (sp.presence_penalty == 0.0f && sp.top_k <= 64) {
-                                batch_out = engine.forward_speculative_topk(
-                                    tok, std::min<uint32_t>(3u, rem),
-                                    [&](uint32_t /*step*/, int32_t draft_id, const int32_t* ids,
-                                        const float* vals, uint32_t nc) -> std::pair<bool, int32_t> {
-                                        if (draft_id < 0) {
-                                            return {false, sampler.sample_topk(ids, vals, nc, sp, nullptr)};
-                                        }
-                                        return sampler.verify_or_resample_topk(ids, vals, nc, draft_id, sp, nullptr);
-                                    });
-                            } else {
-                                batch_out = engine.forward_speculative(
-                                    tok, std::min<uint32_t>(3u, rem),
-                                    [&](uint32_t /*step*/, int32_t draft_id, const float* lg) -> std::pair<bool, int32_t> {
-                                        if (draft_id < 0) {
-                                            return {false, sampler.sample(lg, model.cfg.vocab, sp, &seen)};
-                                        }
-                                        return sampler.verify_or_resample(lg, model.cfg.vocab, draft_id, sp, &seen);
-                                    });
-                            }
-                        } else {
-                            if (greedy_fast) {
-                                batch_out.push_back(engine.forward_token(tok, true, nullptr));
-                            } else {
-                                engine.forward_token(tok, true, logits.data());
-                                batch_out.push_back(sampler.sample(logits.data(), model.cfg.vocab, sp, &seen));
-                            }
-                        }
-                        bool keep_going = true;
-                        for (int32_t next_t : batch_out) {
-                            tok = next_t;
-                            if (!emit_one_token(next_t)) {
-                                keep_going = false;
-                                break;
-                            }
-                        }
-                        if (!keep_going) break;
                     }
                 }
-                const double tg_ms = t_tg.ms();
-                const double pp_tps = prompt_ids.size() * 1000.0 / std::max(pp_ms, 0.1);
-                const double tg_tps = gen_ids.size() * 1000.0 / std::max(tg_ms, 0.1);
-                const auto est = engine.stats();
+                return true;
+            };
 
-                printf("[req #%llu] prompt=%zu (cached=%u, new=%zu) @ %.1f tok/s (%.0fms) | gen=%zu @ %.2f tok/s | hit=%.1f%% | mtp_acc=%.1f%%\n",
-                       (unsigned long long)req_seq, prompt_ids.size(), reused_tokens,
-                       prompt_ids.size() - std::min<size_t>(reused_tokens, prompt_ids.size()),
-                       pp_tps, pp_ms, gen_ids.size(), tg_tps, est.hit_rate(), est.mtp_accept_rate());
-                fflush(stdout);
+            Timer t_tg;
+            if (client_alive && emit_one_token(tok)) {
+                while (int(gen_ids.size()) < max_tokens && client_alive) {
+                    if (is_client_disconnected(cli)) {
+                        client_alive = false;
+                        client_aborted = true;
+                        break;
+                    }
+                    const uint32_t rem = uint32_t(max_tokens - int(gen_ids.size()));
+                    std::vector<int32_t> batch_out;
+                    if (engine.has_mtp() && rem >= 2) {
+                        if (greedy_fast) {
+                            batch_out = engine.forward_speculative_greedy(tok, std::min<uint32_t>(4u, rem));
+                        } else if (sp.top_k <= 64) {
+                            batch_out = engine.forward_speculative_topk(
+                                tok, std::min<uint32_t>(4u, rem),
+                                [&](uint32_t /*step*/, int32_t draft_id, const int32_t* ids,
+                                    const float* vals, uint32_t nc) -> std::pair<bool, int32_t> {
+                                    if (draft_id < 0) {
+                                        return {false, rt.sampler.sample_topk(ids, vals, nc, sp, &seen)};
+                                    }
+                                    return rt.sampler.verify_or_resample_topk(ids, vals, nc, draft_id, sp, &seen);
+                                });
+                        } else {
+                            batch_out = engine.forward_speculative(
+                                tok, std::min<uint32_t>(4u, rem),
+                                [&](uint32_t /*step*/, int32_t draft_id, const float* lg) -> std::pair<bool, int32_t> {
+                                    if (draft_id < 0) {
+                                        return {false, rt.sampler.sample(lg, model.cfg.vocab, sp, &seen)};
+                                    }
+                                    return rt.sampler.verify_or_resample(lg, model.cfg.vocab, draft_id, sp, &seen);
+                                });
+                        }
+                    } else {
+                        if (greedy_fast) {
+                            batch_out.push_back(engine.forward_token(tok, true, nullptr));
+                        } else {
+                            engine.forward_token(tok, true, rt.logits.data());
+                            batch_out.push_back(rt.sampler.sample(rt.logits.data(), model.cfg.vocab, sp, &seen));
+                        }
+                    }
+                    bool keep_going = true;
+                    for (int32_t next_t : batch_out) {
+                        tok = next_t;
+                        if (!emit_one_token(next_t)) {
+                            keep_going = false;
+                            break;
+                        }
+                    }
+                    if (!keep_going) break;
+                }
+            }
+            const double tg_ms = t_tg.ms();
+            const double pp_tps = prompt_ids.size() * 1000.0 / std::max(pp_ms, 0.1);
+            const double tg_tps = gen_ids.size() * 1000.0 / std::max(tg_ms, 0.1);
+            const auto est = engine.stats();
+            rt.update_health(est);
 
+            printf("[req #%llu] prompt=%zu (cached=%u, new=%zu) @ %.1f tok/s (%.0fms) | gen=%zu @ %.2f tok/s | hit=%.1f%% | mtp_acc=%.1f%%%s\n",
+                   (unsigned long long)cur_req_id, prompt_ids.size(), reused_tokens,
+                   prompt_ids.size() - std::min<size_t>(reused_tokens, prompt_ids.size()),
+                   pp_tps, pp_ms, gen_ids.size(), tg_tps, est.hit_rate(), est.mtp_accept_rate(),
+                   client_aborted ? " [aborted]" : "");
+            fflush(stdout);
+
+            if (client_alive && !client_aborted) {
                 if (is_chat) {
-                    ParsedReply parsed = parse_qwen4_reply(full_gen, thinking);
-                    const char* finish_reason = parsed.tool_calls.empty() ? "stop" : "tool_calls";
+                    ParsedReply parsed = parse_qwen4_reply(full_gen, thinking, body.find("tools"));
+                    for (size_t i = 0; i < parsed.tool_calls.size(); i++) {
+                        parsed.tool_calls[i].id = "call_" + std::to_string(created) + "_" +
+                                                  std::to_string(cur_req_id) + "_" + std::to_string(i + 1);
+                    }
+                    const bool hit_length = !hit_eos_or_stop &&
+                                            (int(gen_ids.size()) >= max_tokens || engine.pos() >= engine.max_ctx() - 1);
+                    const char* finish_reason = !parsed.tool_calls.empty() ? "tool_calls"
+                                                                           : (hit_length ? "length" : "stop");
                     if (stream_out) {
-                        if (!parsed.tool_calls.empty()) {
-                            std::ostringstream tc_ev;
-                            tc_ev << "data: {\"id\":\"" << cid << "\",\"object\":\"chat.completion.chunk\",\"created\":"
-                                  << created << ",\"model\":\"" << json_escape(cfg.model_alias)
-                                  << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[";
-                            for (size_t i = 0; i < parsed.tool_calls.size(); i++) {
-                                if (i) tc_ev << ",";
-                                tc_ev << "{\"index\":" << i << ",\"id\":\"" << parsed.tool_calls[i].id
-                                      << "\",\"type\":\"function\",\"function\":{\"name\":\""
-                                      << json_escape(parsed.tool_calls[i].name)
-                                      << "\",\"arguments\":\"" << json_escape(parsed.tool_calls[i].arguments_json) << "\"}}";
+                        for (size_t i = 0; i < parsed.tool_calls.size(); i++) {
+                            const auto& tc = parsed.tool_calls[i];
+                            std::ostringstream tc_start;
+                            tc_start << sse_prefix
+                                     << "\"tool_calls\":[{\"index\":" << i
+                                     << ",\"id\":\"" << tc.id
+                                     << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                                     << json_escape(tc.name)
+                                     << "\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n";
+                            send_str(cli, tc_start.str());
+
+                            if (!tc.arguments_json.empty()) {
+                                std::ostringstream tc_args;
+                                tc_args << sse_prefix
+                                        << "\"tool_calls\":[{\"index\":" << i
+                                        << ",\"function\":{\"arguments\":\""
+                                        << json_escape(tc.arguments_json)
+                                        << "\"}}]},\"finish_reason\":null}]}\n\n";
+                                send_str(cli, tc_args.str());
                             }
-                            tc_ev << "]},\"finish_reason\":null}]}\n\n";
-                            send_str(cli, tc_ev.str());
                         }
                         std::ostringstream fin;
                         fin << "data: {\"id\":\"" << cid << "\",\"object\":\"chat.completion.chunk\",\"created\":"
@@ -897,20 +1185,169 @@ int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
                          << ",\"predicted_per_second\":" << tg_tps << "}}";
                     send_json(cli, 200, "OK", resp.str());
                 }
-            } catch (const std::exception& e) {
+            }
+
+            // Persist warm MoE profile after response flush while still holding exclusive engine turn.
+            rt.completed_reqs++;
+            maybe_save_moe_profile(rt, engine, cfg, est);
+        } catch (const std::exception& e) {
+            if (!sent_sse_hdr) {
                 std::string err = "{\"error\":{\"message\":\"" + json_escape(e.what()) + "\"}}";
                 send_json(cli, 400, "Bad Request", err);
             }
-            closesocket(cli);
+        }
+        return;
+    }
+
+    send_json(cli, 404, "Not Found", "{\"error\":\"not found\"}");
+}
+
+}  // namespace
+
+int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
+                      const ServerConfig& cfg) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "WSAStartup failed\n");
+        return 1;
+    }
+#endif
+
+    SocketFd srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (srv == kInvalidSocket) {
+        fprintf(stderr, "socket() failed\n");
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg.port);
+    inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr);
+
+    if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == kSocketError) {
+        fprintf(stderr, "bind(%s:%u) failed (err=%d)\n", cfg.host.c_str(), cfg.port, last_sock_error());
+        close_socket(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+    if (listen(srv, 64) == kSocketError) {
+        fprintf(stderr, "listen() failed\n");
+        close_socket(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    g_session_dir.clear();
+    if (!cfg.session_dir.empty()) {
+        g_session_dir = std::filesystem::path(cfg.session_dir);
+    } else {
+#ifdef _WIN32
+        std::error_code tmp_ec;
+        g_session_dir = std::filesystem::temp_directory_path(tmp_ec) / "flash8_sessions";
+#else
+        std::error_code shm_ec;
+        constexpr uint64_t kMinShmBytes = 4ull * 1024ull * 1024ull * 1024ull;
+        const std::filesystem::path shm("/dev/shm");
+        if (std::filesystem::exists(shm, shm_ec) && !shm_ec) {
+            const auto sp = std::filesystem::space(shm, shm_ec);
+            if (!shm_ec && sp.available >= kMinShmBytes) {
+                g_session_dir = shm / "flash8_sessions";
+            }
+        }
+        if (g_session_dir.empty()) {
+            std::error_code tmp_ec;
+            g_session_dir = std::filesystem::temp_directory_path(tmp_ec) / "flash8_sessions";
+        }
+#endif
+    }
+    std::error_code dir_ec;
+    std::filesystem::create_directories(g_session_dir, dir_ec);
+    g_session_prefix = "f8_pid" + std::to_string(current_pid()) + "_";
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, posix_signal_handler);
+    std::signal(SIGTERM, posix_signal_handler);
+#endif
+    struct SessionCleanupGuard { ~SessionCleanupGuard() { cleanup_session_files(); } } session_guard;
+
+    ServerRuntime rt;
+    rt.max_chat_slots = std::clamp<size_t>(cfg.max_chat_slots, 1, 32);
+    rt.max_ctx = engine.max_ctx();
+    rt.mtp_enabled = engine.has_mtp();
+    rt.logits.resize(model.cfg.vocab);
+    rt.sys_slot.path = (g_session_dir / (g_session_prefix + "sys.bin")).string();
+    rt.learned_slot.path = (g_session_dir / (g_session_prefix + "learned.bin")).string();
+    rt.update_health(engine.stats());
+
+    printf("[flash8-server] listening on http://%s:%u/v1 (model=%s, max_ctx=%u, slots=%zu, max_conns=%d, slot_dir=%s%s)\n",
+           cfg.host.c_str(), cfg.port, cfg.model_alias.c_str(), cfg.max_ctx,
+           rt.max_chat_slots, ServerRuntime::kMaxActiveConns,
+           g_session_dir.string().c_str(),
+           cfg.moe_profile_path.empty() ? "" : ", moe_profile=on");
+    fflush(stdout);
+
+    while (true) {
+        SocketFd cli = accept(srv, nullptr, nullptr);
+        if (cli == kInvalidSocket) continue;
+        int nodelay = 1;
+        setsockopt(cli, IPPROTO_TCP, TCP_NODELAY,
+                   reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+        const int prev = rt.active_conns.fetch_add(1, std::memory_order_acq_rel);
+        if (prev >= ServerRuntime::kMaxActiveConns) {
+            rt.active_conns.fetch_sub(1, std::memory_order_acq_rel);
+            set_socket_timeout(cli, SO_SNDTIMEO, 2000);
+            send_json(cli, 503, "Service Unavailable",
+                      "{\"error\":{\"message\":\"too many concurrent connections\"}}");
+            close_socket(cli);
             continue;
         }
 
-        send_json(cli, 404, "Not Found", "{\"error\":\"not found\"}");
-        closesocket(cli);
+        try {
+            std::thread([&rt, &model, &engine, &cfg, cli]() {
+                struct ConnGuard {
+                    ServerRuntime& rt;
+                    SocketFd s;
+                    ~ConnGuard() {
+                        close_socket(s);
+                        std::lock_guard<std::mutex> lk(rt.done_mtx);
+                        if (rt.active_conns.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            rt.done_cv.notify_all();
+                        }
+                    }
+                } conn_guard{rt, cli};
+                handle_client(rt, model, engine, cfg, cli);
+            }).detach();
+        } catch (...) {
+            close_socket(cli);
+            std::lock_guard<std::mutex> lk(rt.done_mtx);
+            if (rt.active_conns.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                rt.done_cv.notify_all();
+            }
+        }
     }
 
-    closesocket(srv);
+    {
+        std::unique_lock<std::mutex> dlk(rt.done_mtx);
+        rt.done_cv.wait(dlk, [&] { return rt.active_conns.load(std::memory_order_acquire) == 0; });
+    }
+    close_socket(srv);
+#ifdef _WIN32
     WSACleanup();
+#endif
     return 0;
 }
 

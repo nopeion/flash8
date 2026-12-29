@@ -78,6 +78,29 @@ public:
         });
     }
 
+    // Dynamic work-stealing over [0, total) in chunks of `grain`, invoking fn(begin, end).
+    template <typename Fn>
+    void parallel_for_dynamic(uint32_t total, uint32_t grain, Fn&& fn) {
+        if (total == 0) return;
+        if (grain == 0) grain = 1;
+        if (n_threads_ <= 1 || total <= grain) {
+            fn(0u, total);
+            return;
+        }
+        struct alignas(64) AlignedCounter {
+            std::atomic<uint32_t> val{0};
+        };
+        AlignedCounter next_idx;
+        parallel_for_threads([&](uint32_t /*tid*/, uint32_t /*nt*/) {
+            while (true) {
+                const uint32_t b = next_idx.val.fetch_add(grain, std::memory_order_relaxed);
+                if (b >= total) break;
+                const uint32_t e = (b + grain < total) ? (b + grain) : total;
+                fn(b, e);
+            }
+        });
+    }
+
 private:
     static inline void cpu_pause() {
 #if defined(_MSC_VER)
@@ -115,10 +138,10 @@ private:
 
     uint32_t n_threads_;
     std::vector<std::thread> workers_;
-    std::atomic<uint64_t> epoch_{0};
-    std::atomic<uint32_t> done_count_{0};
-    std::atomic<bool> stop_{false};
-    void (*task_fn_)(void*, uint32_t, uint32_t) = nullptr;
+    alignas(64) std::atomic<uint64_t> epoch_{0};
+    alignas(64) std::atomic<uint32_t> done_count_{0};
+    alignas(64) std::atomic<bool> stop_{false};
+    alignas(64) void (*task_fn_)(void*, uint32_t, uint32_t) = nullptr;
     void* task_ctx_ = nullptr;
 };
 

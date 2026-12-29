@@ -1,9 +1,16 @@
 // hwbench_nvme <file> [n_reads] — random 4 KiB reads from an existing file,
 // unbuffered (FILE_FLAG_NO_BUFFERING), at queue depths 1 / 4 / 16 threads.
 // Models the SSD tier (engram rows, cold experts) on the real drive.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -36,6 +43,7 @@ static int run_depth(const char* path, uint64_t n_blocks, int nthreads,
     std::vector<uint64_t> sink(size_t(nthreads), 0);
     for (int t = 0; t < nthreads; t++) {
         threads.emplace_back([&, t] {
+#ifdef _WIN32
             HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
                                    OPEN_EXISTING,
                                    FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,
@@ -65,6 +73,25 @@ static int run_depth(const char* path, uint64_t n_blocks, int nthreads,
             _aligned_free(buf);
             CloseHandle(h);
             sink[size_t(t)] = acc;
+#else
+            const int fd = open(path, O_RDONLY);
+            if (fd < 0) return;
+            uint8_t* buf = static_cast<uint8_t*>(std::aligned_alloc(4096, 4096));
+            if (!buf) {
+                close(fd);
+                return;
+            }
+            uint64_t acc = 0;
+            for (uint64_t blk : offsets[size_t(t)]) {
+                const ssize_t got = pread(fd, buf, 4096, static_cast<off_t>(blk * 4096ull));
+                if (got == 4096) {
+                    for (int i = 0; i < 4096; i += 64) acc += buf[i];
+                }
+            }
+            std::free(buf);
+            close(fd);
+            sink[size_t(t)] = acc;
+#endif
         });
     }
     for (auto& th : threads) th.join();
@@ -83,6 +110,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     const uint64_t reads = argc > 2 ? strtoull(argv[2], nullptr, 10) : 20000;
+    uint64_t fsize = 0;
+#ifdef _WIN32
     HANDLE h = CreateFileA(argv[1], GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -92,9 +121,25 @@ int main(int argc, char** argv) {
     LARGE_INTEGER size;
     GetFileSizeEx(h, &size);
     CloseHandle(h);
-    const uint64_t n_blocks = uint64_t(size.QuadPart) / 4096;
+    fsize = static_cast<uint64_t>(size.QuadPart);
+#else
+    const int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "cannot open %s (errno %d)\n", argv[1], errno);
+        return 1;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "fstat failed for %s (errno %d)\n", argv[1], errno);
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    fsize = static_cast<uint64_t>(st.st_size);
+#endif
+    const uint64_t n_blocks = fsize / 4096;
     printf("file: %s (%.2f GB, %llu blocks of 4K)\n", argv[1],
-           double(size.QuadPart) / 1e9, (unsigned long long)n_blocks);
+           double(fsize) / 1e9, (unsigned long long)n_blocks);
     run_depth(argv[1], n_blocks, 1, reads, 12345);
     run_depth(argv[1], n_blocks, 4, reads, 12345);
     run_depth(argv[1], n_blocks, 16, reads, 12345);

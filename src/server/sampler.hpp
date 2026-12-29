@@ -34,7 +34,7 @@ public:
                         const std::unordered_map<int32_t, uint32_t>* seen = nullptr) {
         Cand buf[64];
         uint32_t m = build_dist_from_topk(ids, vals, n_cand, p, seen, buf);
-        if (m == 0) return ids[0];
+        if (m == 0) return (n_cand > 0) ? ids[0] : 0;
         if (p.temperature <= 0.0f || m == 1) return buf[0].id;
         return draw_from_dist(buf, m);
     }
@@ -46,7 +46,10 @@ public:
         const std::unordered_map<int32_t, uint32_t>* seen = nullptr) {
         Cand buf[64];
         uint32_t m = build_dist_from_topk(ids, vals, n_cand, p, seen, buf);
-        if (m == 0) return {ids[0] == draft_id, ids[0]};
+        if (m == 0) {
+            const int32_t fallback = (n_cand > 0) ? ids[0] : 0;
+            return {fallback == draft_id, fallback};
+        }
         if (p.temperature <= 0.0f) return {buf[0].id == draft_id, buf[0].id};
         return verify_from_dist(buf, m, draft_id);
     }
@@ -54,7 +57,7 @@ public:
     // Zero-allocation fast O(vocab) top-k extraction + sampling over full logits.
     int32_t sample(const float* logits, uint32_t vocab, const SampleParams& p,
                    const std::unordered_map<int32_t, uint32_t>* seen = nullptr) {
-        if (p.temperature <= 0.0f && (!seen || p.presence_penalty == 0.0f)) {
+        if (p.temperature <= 0.0f && (!seen || seen->empty() || p.presence_penalty == 0.0f)) {
             int32_t best = 0;
             float best_v = logits[0];
             for (uint32_t i = 1; i < vocab; i++) {
@@ -94,6 +97,7 @@ private:
                                       int32_t* out_ids, float* out_vals) {
         if (k == 0 || vocab == 0) return 0;
         const bool apply_pen = (seen != nullptr && pres_pen != 0.0f && !seen->empty());
+        const bool can_reject_raw = (!apply_pen || pres_pen > 0.0f);
         Cand heap[64];
         uint32_t hsz = 0;
         float min_v = -1e30f;
@@ -111,12 +115,10 @@ private:
                         if (heap[j].v < min_v) { min_v = heap[j].v; min_idx = j; }
                     }
                 }
-            } else if (v > min_v) {
-                // Fast-path reject skips 99.95% of vocab with ZERO hash lookups!
-                if (apply_pen && seen->count(int32_t(i))) {
-                    v -= pres_pen;
-                    if (v <= min_v) continue;
-                }
+            } else if (!can_reject_raw || v > min_v) {
+                // Fast-path reject skips 99.95% of vocab with ZERO hash lookups when pres_pen >= 0!
+                if (apply_pen && seen->count(int32_t(i))) v -= pres_pen;
+                if (v <= min_v) continue;
                 heap[min_idx] = {int32_t(i), v};
                 min_idx = 0;
                 min_v = heap[0].v;
@@ -165,6 +167,10 @@ private:
         for (uint32_t i = 0; i < out_n; i++) {
             buf[i].v = std::exp((buf[i].v - mx) * inv_t);
             sum += buf[i].v;
+        }
+        if (!(sum > 0.0f) || !std::isfinite(sum)) {
+            buf[0].v = 1.0f;
+            return 1;
         }
         const float inv_s = 1.0f / sum;
         for (uint32_t i = 0; i < out_n; i++) buf[i].v *= inv_s;
@@ -217,6 +223,7 @@ private:
         for (uint32_t i = 0; i < m; i++) buf[i].v *= inv_p;
         p_draft *= inv_p;
 
+        if (m == 1 && buf[0].id == draft_id) return {true, draft_id};
         std::uniform_real_distribution<float> udist(0.0f, 1.0f);
         if (draft_pos >= 0 && udist(rng_) < p_draft) {
             return {true, draft_id};

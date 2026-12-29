@@ -1,6 +1,8 @@
 // flash8_server <model.gguf> [--ctx 262144] [--port 8080] [--host 127.0.0.1]
 //               [--threads 12] [--alias qwen4-35b-a3b] [--no-think]
 //               [--headroom 830] [--cache-mib 0] [--mtp-depth 2]
+//               [--slots 8] [--session-dir <path>]
+//               [--moe-profile <path> | --no-moe-profile]
 #include "core/common.hpp"
 #include "model/cuda_engine.hpp"
 #include "server/http_server.hpp"
@@ -8,23 +10,55 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 using namespace f8;
 
+static std::string default_moe_profile_path(const std::string& model_path,
+                                            const ModelConfig& cfg) {
+    std::error_code ec;
+    auto dir = std::filesystem::temp_directory_path(ec) / "flash8_sessions";
+    std::filesystem::create_directories(dir, ec);
+    uint64_t h = 1469598103934665603ull;
+    auto mix_bytes = [&](const void* data, size_t len) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < len; i++) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+    };
+    const std::string fname = std::filesystem::path(model_path).filename().string();
+    mix_bytes(fname.data(), fname.size());
+    std::error_code fsec;
+    const uint64_t fsz = std::filesystem::file_size(model_path, fsec);
+    if (!fsec) mix_bytes(&fsz, sizeof(fsz));
+    const uint32_t meta[4] = {cfg.n_layers, cfg.hidden, cfg.vocab, cfg.moe.n_experts};
+    mix_bytes(meta, sizeof(meta));
+    char hex[40];
+    snprintf(hex, sizeof(hex), "moe_profile_%016llx.bin",
+             static_cast<unsigned long long>(h));
+    return (dir / hex).string();
+}
+
 static void usage() {
     fprintf(stderr,
             "usage: flash8_server <model.gguf> [options]\n"
-            "  --ctx <n>         max context tokens (default 262144)\n"
-            "  --port <n>        HTTP port (default 8080)\n"
-            "  --host <ip>       bind host (default 127.0.0.1)\n"
-            "  --threads <n>     CPU MoE threads (default 12)\n"
-            "  --alias <name>    model id exposed in /v1/models (default qwen4-35b-a3b)\n"
-            "  --headroom <mib>  VRAM headroom MiB below WDDM limit (default 830)\n"
-            "  --cache-mib <mib> cap VRAM MoE expert cache (default 0 = auto)\n"
-            "  --mtp-depth <n>   native blk.40 MTP draft depth 0..3 (default 2, 0=off)\n"
-            "  --no-mtp          disable native blk.40 MTP speculative decoding\n"
-            "  --no-think        disable <think> prefix by default\n");
+            "  --ctx <n>            max context tokens (default 262144)\n"
+            "  --port <n>           HTTP port (default 8080)\n"
+            "  --host <ip>          bind host (default 127.0.0.1)\n"
+            "  --threads <n>        CPU MoE threads (default 12)\n"
+            "  --alias <name>       model id exposed in /v1/models (default qwen4-35b-a3b)\n"
+            "  --headroom <mib>     VRAM headroom MiB below WDDM limit (default 830)\n"
+            "  --cache-mib <mib>    cap VRAM MoE expert cache (default 0 = auto)\n"
+            "  --mtp-depth <n>      native blk.40 MTP draft depth 0..3 (default 2, 0=off)\n"
+            "  --no-mtp             disable native blk.40 MTP speculative decoding\n"
+            "  --slots <n>          concurrent cached conversation slots 1..32 (default 8)\n"
+            "  --session-dir <path> session snapshot directory (auto /dev/shm on Linux)\n"
+            "  --moe-profile <path> persistent warm MoE cache profile file\n"
+            "  --no-moe-profile     disable auto warm MoE cache profile load/save\n"
+            "  --api-key <secret>   require Authorization: Bearer <secret> (or F8_API_KEY env)\n"
+            "  --no-think           disable <think> prefix by default\n");
 }
 
 int main(int argc, char** argv) {
@@ -62,6 +96,21 @@ int main(int argc, char** argv) {
         } else if (a == "--no-mtp") {
             ecfg.enable_mtp = false;
             ecfg.mtp_draft_steps = 0;
+        } else if (a == "--slots" && i + 1 < argc) {
+            int n = std::atoi(argv[++i]);
+            if (n < 1) n = 1;
+            if (n > 32) n = 32;
+            scfg.max_chat_slots = size_t(n);
+        } else if (a == "--session-dir" && i + 1 < argc) {
+            scfg.session_dir = argv[++i];
+        } else if (a == "--moe-profile" && i + 1 < argc) {
+            scfg.moe_profile_path = argv[++i];
+            scfg.auto_moe_profile = true;
+        } else if (a == "--no-moe-profile") {
+            scfg.auto_moe_profile = false;
+            scfg.moe_profile_path.clear();
+        } else if (a == "--api-key" && i + 1 < argc) {
+            scfg.api_key = argv[++i];
         } else if (a == "--no-think") {
             scfg.enable_thinking = false;
         } else if (a == "-h" || a == "--help") {
@@ -73,6 +122,11 @@ int main(int argc, char** argv) {
     }
 
     if (model_path.empty()) { usage(); return 1; }
+    if (scfg.api_key.empty()) {
+        if (const char* env_key = std::getenv("F8_API_KEY"); env_key && env_key[0] != '\0') {
+            scfg.api_key = env_key;
+        }
+    }
 
     try {
         Timer t0;
@@ -83,6 +137,17 @@ int main(int argc, char** argv) {
 
         Timer t1;
         Qwen4CudaEngine engine(model, ecfg);
+        if (scfg.auto_moe_profile && scfg.moe_profile_path.empty()) {
+            scfg.moe_profile_path = default_moe_profile_path(model_path, model.cfg);
+        }
+        if (!scfg.moe_profile_path.empty()) {
+            Timer t_mp;
+            if (engine.load_moe_profile(scfg.moe_profile_path)) {
+                printf("[flash8] loaded warm MoE cache profile %s in %.0f ms\n",
+                       scfg.moe_profile_path.c_str(), t_mp.ms());
+                fflush(stdout);
+            }
+        }
         auto st = engine.stats();
         printf("[flash8] CUDA+Hybrid engine ready in %.0f ms | ctx=%u | threads=%u | MTP=%s | VRAM=%.0f MiB (free %.0f MiB) | MoE cache=%u slots/layer (%u experts)\n",
                t1.ms(), ecfg.max_ctx, ecfg.cpu_threads,

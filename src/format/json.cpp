@@ -1,5 +1,8 @@
 #include "format/json.hpp"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace f8::json {
 
 namespace {
@@ -21,6 +24,7 @@ struct Parser {
         p++;
     }
     bool consume(char c) {
+        skip_ws();
         if (p < end && *p == c) { p++; return true; }
         return false;
     }
@@ -97,9 +101,23 @@ struct Parser {
     Value parse_value() {
         Value v;
         switch (peek()) {
-            case 'n': p += 4; v.kind = Value::Kind::Null; return v;             // null
-            case 't': p += 4; v.kind = Value::Kind::Bool; v.b = true; return v; // true
-            case 'f': p += 5; v.kind = Value::Kind::Bool; v.b = false; return v;// false
+            case 'n':
+                F8_CHECK(p + 4 <= end && std::memcmp(p, "null", 4) == 0, "json: bad literal");
+                p += 4;
+                v.kind = Value::Kind::Null;
+                return v;
+            case 't':
+                F8_CHECK(p + 4 <= end && std::memcmp(p, "true", 4) == 0, "json: bad literal");
+                p += 4;
+                v.kind = Value::Kind::Bool;
+                v.b = true;
+                return v;
+            case 'f':
+                F8_CHECK(p + 5 <= end && std::memcmp(p, "false", 5) == 0, "json: bad literal");
+                p += 5;
+                v.kind = Value::Kind::Bool;
+                v.b = false;
+                return v;
             case '"': v.kind = Value::Kind::String; v.s = parse_string(); return v;
             case '[': {
                 p++;
@@ -137,13 +155,15 @@ struct Parser {
                     num.push_back(*p++);
                 }
                 F8_CHECK(!num.empty(), "json: bad number");
+                char* endp = nullptr;
                 if (is_double) {
                     v.kind = Value::Kind::Double;
-                    v.d = strtod(num.c_str(), nullptr);
+                    v.d = std::strtod(num.c_str(), &endp);
                 } else {
                     v.kind = Value::Kind::Int;
-                    v.i = strtoll(num.c_str(), nullptr, 10);
+                    v.i = std::strtoll(num.c_str(), &endp, 10);
                 }
+                F8_CHECK(endp == num.c_str() + num.size(), "json: bad number");
                 return v;
             }
         }
@@ -156,6 +176,7 @@ Value parse(const std::string& text) {
     Parser pr{text.data(), text.data() + text.size()};
     Value v = pr.parse_value();
     pr.skip_ws();
+    F8_CHECK(pr.p == pr.end, "json: trailing characters");
     return v;
 }
 

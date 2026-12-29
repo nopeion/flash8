@@ -25,9 +25,12 @@ struct Tokenizer {
     static Tokenizer from_json(const json::Value& v);
     static Tokenizer from_gguf(const GgufFile& g);
 
-    // Encode: special tokens split greedily (longest first), then regex
-    // pre-tokenization, byte remap, BPE.
-    std::vector<int32_t> encode(const std::string& text) const;
+    // Encode: when `allow_special` is true, special tokens split greedily
+    // (longest first); when false, all text is encoded strictly as plain text.
+    std::vector<int32_t> encode(const std::string& text, bool allow_special = true) const;
+    // Append encoded token ids to `out`.
+    void encode_append(const std::string& text, bool allow_special,
+                       std::vector<int32_t>& out) const;
     // Decode ids back to text (byte-level inverse).
     std::string decode(const std::vector<int32_t>& ids) const;
 

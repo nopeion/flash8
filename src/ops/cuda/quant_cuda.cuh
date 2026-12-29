@@ -12,6 +12,57 @@ namespace f8::cu {
 // (ensures zero cudaMalloc inside CUDA graph capture!).
 void prealloc_cuda_scratch();
 
+// Quantize activation tensor X[B, in_cols] (in_cols % 32 == 0) into internal
+// 40-byte Q8_1 blocks (float d, float s = d * sum(q), int32_t qs[8]) for __dp4a.
+void launch_quantize_q8_1(const float* d_X, void* d_X_q8_1, uint32_t in_cols,
+                          uint32_t B, cudaStream_t stream);
+
+// Convert fp32 array [n] to fp16 [n] (vectorized float4 -> uint2 when aligned).
+void launch_convert_f32_to_f16(const float* d_src, uint16_t* d_dst,
+                               uint32_t n, cudaStream_t stream);
+
+// SoA planar Q8_0 repack & __dp4a / WMMA GEMM (zero extra VRAM, 16B aligned int4 loads).
+void launch_repack_q8_0_soa(const void* d_q8_0_src, int8_t* d_qs_dst,
+                            uint16_t* d_scales_dst, uint32_t out_rows,
+                            uint32_t in_cols, cudaStream_t stream);
+void launch_gemm_q8_0_soa(const int8_t* d_qs, const uint16_t* d_scales,
+                          const float* d_X, float* d_Y,
+                          uint32_t out_rows, uint32_t in_cols, uint32_t B,
+                          cudaStream_t stream, bool add_to_y = false,
+                          float scale = 1.0f);
+void launch_gemm_q8_0_soa_preq(const int8_t* d_qs, const uint16_t* d_scales,
+                               const void* d_X_q8_1, float* d_Y,
+                               uint32_t out_rows, uint32_t in_cols, uint32_t B,
+                               cudaStream_t stream, bool add_to_y = false,
+                               float scale = 1.0f);
+
+// Planar 16B-aligned SoA Q6_K repack (chunked) & shared-memory Q8_1 __dp4a GEMV/GEMM.
+// Zero extra VRAM (210 B/superblock: ql=128B, qh=64B, sc=16B, d=2B; in_cols % 256 == 0).
+void launch_repack_q6_k_soa_chunk(const void* d_q6_k_src,
+                                  uint8_t* d_ql_dst, uint8_t* d_qh_dst,
+                                  int8_t* d_sc_dst, uint16_t* d_d_dst,
+                                  uint32_t row_offset, uint32_t chunk_rows,
+                                  uint32_t in_cols, cudaStream_t stream);
+void launch_gemm_q6_k_soa(const uint8_t* d_ql, const uint8_t* d_qh,
+                          const int8_t* d_sc, const uint16_t* d_d,
+                          const float* d_X, float* d_Y,
+                          uint32_t out_rows, uint32_t in_cols, uint32_t B,
+                          cudaStream_t stream, bool add_to_y = false,
+                          float scale = 1.0f);
+
+// FR-Spec draft LM head (B=1): computes logits[0 .. n_prefix + *d_n_extra - 1]
+// where [0..n_prefix) are contiguous rows 0..n_prefix-1 of SoA Q6_K output.weight,
+// and [n_prefix..n_prefix+*d_n_extra) are indexed rows d_extra_ids[0..*d_n_extra-1].
+// max_extra is the fixed upper bound on *d_n_extra so the grid size is static and
+// 100% CUDA-Graph capture safe!
+void launch_gemm_q6_k_soa_shortlist(
+    const uint8_t* d_ql, const uint8_t* d_qh,
+    const int8_t* d_sc, const uint16_t* d_d,
+    const float* d_X, float* d_Y,
+    uint32_t n_prefix,
+    const uint32_t* d_extra_ids, const uint32_t* d_n_extra, uint32_t max_extra,
+    uint32_t in_cols, cudaStream_t stream);
+
 // Quantized matrix-vector multiply: y[out_rows] = W[out_rows, in_cols] @ x[in_cols]
 // If add_to_y is true, computes y[r] = y[r] + scale * dot(W[r], x).
 void launch_gemv_q(uint32_t ggml_type, const void* d_W, const float* d_x,
@@ -158,6 +209,18 @@ void launch_hc_init(const float* d_emb, float* d_res_hc, uint32_t hc,
 // GPU argmax on logits[vocab] -> writes single int32_t token id.
 void launch_argmax(const float* d_logits, int32_t* d_out_id, uint32_t n,
                    cudaStream_t stream);
+// GPU argmax + top-2 confidence margin (v1 - v2, from distinct indices).
+void launch_argmax_with_margin(const float* d_logits, int32_t* d_out_id,
+                               float* d_out_margin, uint32_t n,
+                               cudaStream_t stream);
+// Argmax + top-2 margin over d_logits[0 .. n_prefix + *d_n_extra - 1],
+// mapping winning index i >= n_prefix -> int32_t(d_extra_ids[i - n_prefix])!
+void launch_argmax_with_margin_shortlist(
+    const float* d_logits,
+    uint32_t n_prefix,
+    const uint32_t* d_extra_ids, const uint32_t* d_n_extra, uint32_t max_extra,
+    int32_t* d_out_id, float* d_out_margin,
+    cudaStream_t stream);
 // Batched GPU argmax for B <= 4 rows of logits[B, vocab] -> d_out_ids[B] in 2 kernel launches!
 void launch_argmax_batch(const float* d_logits, int32_t* d_out_ids, uint32_t n,
                          uint32_t B, cudaStream_t stream);
@@ -182,7 +245,8 @@ void launch_moe_gpu_hits_fused(
     uint32_t up_type, size_t up_bytes,
     uint32_t down_type,
     const float* d_x, float* d_act_buf, float* d_sub_out,
-    uint32_t hidden, uint32_t ff, cudaStream_t stream);
+    uint32_t hidden, uint32_t ff, cudaStream_t stream,
+    const void* d_X_q8_1_preq = nullptr);
 
 // Quantize fp32 vector [n] (n % 32 == 0) to Q8_0 directly on GPU (zero host sync!).
 void launch_quantize_q8_0(const float* d_src, void* d_dst, uint32_t n, cudaStream_t stream);
@@ -215,6 +279,25 @@ void launch_qsa_topk_union_gpu(const float* d_scores, uint32_t scores_stride,
                                uint32_t* d_u_info, cudaStream_t stream,
                                const uint32_t* d_pos_ptr = nullptr);
 
+// Fused QSA Q8_0 Indexer Score + 2048-bin Histogram + exact Top-K + Union builder.
+// Eliminates the separate k_qsa_topk_hist_batch launch and ~7.5 MB global score read.
+void launch_qsa_indexer_score_and_topk_union_gpu(
+    float* d_iq, const float* d_q_norm,
+    const void* d_pooled_q8, float* d_scores,
+    uint32_t scores_stride,
+    uint32_t max_n_pools, uint32_t start_pos,
+    uint32_t pool_sz, uint32_t B,
+    uint32_t idx_heads, uint32_t idx_dim,
+    uint32_t rotary_dim, double theta, float eps,
+    uint32_t max_k_pools, uint32_t max_kp_stride,
+    uint32_t max_ties, uint32_t map_stride,
+    uint32_t* d_counts, uint32_t* d_gt_idx,
+    uint32_t* d_tie_idx, float* d_tie_val,
+    int32_t* d_pool_to_u, uint32_t* d_union_pools,
+    uint32_t* d_tok_kv_map, uint32_t* d_tok_n_sel,
+    uint32_t* d_u_info, cudaStream_t stream,
+    const uint32_t* d_pos_ptr = nullptr);
+
 // Fused batch indexer tail update + optional Q8_0 pool key quantization + optional MTP snapshots (1 kernel!).
 void launch_qsa_idx_tail_update_batch(const float* d_idx_k_raw, float* d_idx_raw_tail,
                                       const float* d_k_norm, uint8_t* d_idx_pool_q8,
@@ -242,6 +325,18 @@ void launch_qsa_gather_mapped_hist(uint8_t* const* d_k_pages, uint8_t* const* d_
                                    uint32_t pool_sz, uint32_t kv_row_bytes,
                                    cudaStream_t stream,
                                    const uint32_t* d_pos_ptr = nullptr);
+// Race-free 2-kernel per-layer GPU-autonomous VRAM KV-pool cache plan + gather_hist.
+// cache_n_pools must be a power of 2 (<= 2048); d_cache_tags initialized to 0xFFFFFFFFu on reset.
+void launch_qsa_cache_plan_and_gather_hist(
+    uint8_t* const* d_k_pages, uint8_t* const* d_v_pages,
+    const uint32_t* d_union_pools, const uint32_t* d_u_info,
+    uint8_t* d_k_sel_q8, uint8_t* d_v_sel_q8,
+    uint8_t* d_k_cache, uint8_t* d_v_cache,
+    uint32_t* d_cache_tags, uint32_t cache_n_pools,
+    uint32_t max_u_pools, uint32_t hist_pool_lim,
+    uint32_t pool_sz, uint32_t kv_row_bytes,
+    cudaStream_t stream,
+    const uint32_t* d_pos_ptr = nullptr);
 void launch_qsa_gather_mapped_tail(uint8_t* const* d_k_pages, uint8_t* const* d_v_pages,
                                    const uint32_t* d_union_pools, const uint32_t* d_u_info,
                                    uint8_t* d_k_sel_q8, uint8_t* d_v_sel_q8,
@@ -368,7 +463,8 @@ void launch_moe_gpu_hits_small(
     uint32_t up_type, size_t up_bytes,
     uint32_t down_type,
     const float* d_X, float* d_act_buf, float* d_sub_out,
-    uint32_t hidden, uint32_t ff, uint32_t B, cudaStream_t stream);
+    uint32_t hidden, uint32_t ff, uint32_t B, cudaStream_t stream,
+    const void* d_X_q8_1_preq = nullptr);
 
 // Slot-grouped GPU MoE hits for B <= 4 (reads each shared VRAM expert ONCE across all hitting tokens!)
 struct GpuGroupedHitBatch {
@@ -381,6 +477,25 @@ struct GpuGroupedHitBatch {
 
 void launch_moe_gpu_hits_grouped(
     const uint8_t* d_pool, const GpuGroupedHitBatch& batch,
+    uint32_t gate_type, size_t gate_bytes,
+    uint32_t up_type, size_t up_bytes,
+    uint32_t down_type,
+    const float* d_X, float* d_act_buf, float* d_sub_out,
+    uint32_t hidden, uint32_t ff, cudaStream_t stream,
+    const void* d_X_q8_1_preq = nullptr);
+
+// Grouped-slot WMMA Tensor Core GPU MoE for prefill (32x64x32 tile, IQ3_S / IQ4_XS / Q4_K).
+struct MoeWmmaTile {
+    uint32_t slot_idx;   // index into d_slot_off[]
+    uint32_t task_start; // start index into d_sorted_toks[] / d_sorted_w[]
+    uint32_t m_cnt;      // 1..32 tokens in this tile
+};
+
+void launch_moe_gpu_wmma_grouped(
+    const uint8_t* d_weight_base,
+    const size_t* d_slot_off,
+    const MoeWmmaTile* d_tiles, uint32_t n_tiles,
+    const uint32_t* d_sorted_toks, const float* d_sorted_w,
     uint32_t gate_type, size_t gate_bytes,
     uint32_t up_type, size_t up_bytes,
     uint32_t down_type,

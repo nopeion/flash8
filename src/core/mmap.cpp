@@ -2,11 +2,20 @@
 
 #include "core/common.hpp"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace f8 {
+
+#ifdef _WIN32
 
 MappedFile::MappedFile(const std::string& path) {
     HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
@@ -53,10 +62,72 @@ MappedFile::MappedFile(MappedFile&& other) noexcept
 
 MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
     if (this != &other) {
-        this->~MappedFile();
-        new (this) MappedFile(std::move(other));
+        if (data_) UnmapViewOfFile(data_);
+        if (map_handle_) CloseHandle(map_handle_);
+        if (file_handle_) CloseHandle(file_handle_);
+        data_ = other.data_;
+        size_ = other.size_;
+        file_handle_ = other.file_handle_;
+        map_handle_ = other.map_handle_;
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.file_handle_ = nullptr;
+        other.map_handle_ = nullptr;
     }
     return *this;
 }
+
+#else
+
+MappedFile::MappedFile(const std::string& path) {
+    const int fd = open(path.c_str(), O_RDONLY);
+    F8_CHECK(fd >= 0, ("cannot open " + path).c_str());
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        throw Error("fstat failed for " + path);
+    }
+    size_ = static_cast<uint64_t>(st.st_size);
+    if (size_ == 0) {
+        close(fd);
+        return;
+    }
+    void* p = mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) {
+        close(fd);
+        throw Error("mmap failed for " + path);
+    }
+    madvise(p, static_cast<size_t>(size_), MADV_RANDOM);
+    data_ = static_cast<uint8_t*>(p);
+    fd_ = fd;
+}
+
+MappedFile::~MappedFile() {
+    if (data_) munmap(data_, static_cast<size_t>(size_));
+    if (fd_ >= 0) close(fd_);
+}
+
+MappedFile::MappedFile(MappedFile&& other) noexcept
+    : data_(other.data_), size_(other.size_), fd_(other.fd_) {
+    other.data_ = nullptr;
+    other.size_ = 0;
+    other.fd_ = -1;
+}
+
+MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
+    if (this != &other) {
+        if (data_) munmap(data_, static_cast<size_t>(size_));
+        if (fd_ >= 0) close(fd_);
+        data_ = other.data_;
+        size_ = other.size_;
+        fd_ = other.fd_;
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.fd_ = -1;
+    }
+    return *this;
+}
+
+#endif
 
 }  // namespace f8

@@ -31,7 +31,7 @@ struct CudaEngineConfig {
     uint32_t cpu_threads = 12;         // 12 threads = DDR5 sweet spot on 8C/16T AVX-512 CPUs
     uint32_t vram_headroom_mib = 830;  // strictly avoid Windows WDDM shared-VRAM spill!
     uint32_t max_moe_cache_mib = 0;    // 0 = auto-fill up to headroom
-    uint32_t max_promotions_per_tok = 4;
+    uint32_t max_promotions_per_tok = 8;
     bool enable_dynamic_cache = true;
     bool enable_mtp = true;
     uint32_t mtp_draft_steps = 2;      // 2-step native Qwen4 MTP speculative decoding
@@ -122,6 +122,11 @@ public:
     // to/from an NVMe binary file for instant multi-session switching & shared system-prompt cache.
     bool save_full_session(const std::string& file_path) const;
     bool restore_full_session(const std::string& file_path);
+
+    // Save/load persistent warm MoE expert cache profile (hot expert IDs + frequencies
+    // for all trunk layers + blk.40) so server restarts skip cold-cache warmup (~270ms load).
+    bool save_moe_profile(const std::string& file_path) const;
+    bool load_moe_profile(const std::string& file_path);
 
     // Current live sequence token history.
     const std::vector<int32_t>& token_history() const;

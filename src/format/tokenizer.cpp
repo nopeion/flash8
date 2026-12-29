@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace f8 {
 
@@ -41,14 +42,14 @@ static void utf8_encode(std::string& out, uint32_t cp) {
 }
 
 // Decode one UTF-8 codepoint at s[i]; sets i past it. 0xFFFD on bad input.
-static uint32_t utf8_next(const std::string& s, size_t& i) {
-    unsigned char c = s[i];
+static uint32_t utf8_next(std::string_view s, size_t& i) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
     size_t n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
     if (n == 0) { i++; return c; }
     if (i + n >= s.size()) { i++; return 0xFFFD; }
     uint32_t cp = n == 1 ? (c & 0x1Fu) : n == 2 ? (c & 0x0Fu) : (c & 0x07u);
     for (size_t k = 1; k <= n; k++) {
-        unsigned char cc = s[i + k];
+        unsigned char cc = static_cast<unsigned char>(s[i + k]);
         if ((cc & 0xC0) != 0x80) { i++; return 0xFFFD; }
         cp = (cp << 6) | (cc & 0x3F);
     }
@@ -56,11 +57,16 @@ static uint32_t utf8_next(const std::string& s, size_t& i) {
     return cp;
 }
 
-std::string Tokenizer::byte_remap(const std::string& utf8) {
+static void byte_remap_into(std::string_view utf8, std::string& out) {
     const char32_t* remap = byte_remap_table();
-    std::string out;
-    out.reserve(utf8.size());
+    out.clear();
+    if (out.capacity() < utf8.size() * 2) out.reserve(utf8.size() * 2);
     for (unsigned char c : utf8) utf8_encode(out, remap[c]);
+}
+
+std::string Tokenizer::byte_remap(const std::string& utf8) {
+    std::string out;
+    byte_remap_into(utf8, out);
     return out;
 }
 
@@ -87,7 +93,7 @@ std::string Tokenizer::byte_unmap(const std::string& remapped) {
 //  (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|
 //  ` ?`[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // with leftmost-first alternation and backtracking quantifiers.
-static size_t next_piece_len(const std::string& s, size_t i) {
+static size_t next_piece_len(std::string_view s, size_t i) {
     const size_t n = s.size();
     size_t j = i;
     uint32_t c0 = utf8_next(s, j);
@@ -100,7 +106,7 @@ static size_t next_piece_len(const std::string& s, size_t i) {
     if (c0 == '\'') {
         static const char* cons[] = {"s", "t", "re", "ve", "m", "ll", "d"};
         for (const char* ct : cons) {
-            size_t len = strlen(ct);
+            size_t len = std::strlen(ct);
             if (j + len > n) continue;
             bool ok = true;
             for (size_t m = 0; m < len; m++) {
@@ -124,13 +130,12 @@ static size_t next_piece_len(const std::string& s, size_t i) {
     };
 
     // alt 2: [^\r\n\p{L}\p{N}]?\p{L}+
-    {
-        size_t q = scan_while(i, is_l);
-        if (q > i) return q - i;
-        if (c0 != '\r' && c0 != '\n' && !is_l(c0) && !is_n(c0) && j < n) {
-            size_t q2 = scan_while(j, is_l);
-            if (q2 > j) return q2 - i;
-        }
+    if (is_l(c0)) {
+        return scan_while(j, is_l) - i;
+    }
+    if (c0 != '\r' && c0 != '\n' && !is_n(c0) && j < n) {
+        size_t q2 = scan_while(j, is_l);
+        if (q2 > j) return q2 - i;
     }
 
     // alt 3: \p{N} (single digit for Qwen4 / Qwen3.5; GLM used \p{N}{1,3})
@@ -188,9 +193,9 @@ std::vector<std::string> Tokenizer::pre_tokenize(const std::string& text) const 
 
 // ---- BPE ----------------------------------------------------------------------
 
-static uint64_t merge_hash(const std::string& a, const std::string& b) {
+static uint64_t merge_hash(std::string_view a, std::string_view b) {
     uint64_t h = 1469598103934665603ull;
-    auto mix = [&](const std::string& x) {
+    auto mix = [&](std::string_view x) {
         for (unsigned char c : x) { h ^= c; h *= 1099511628211ull; }
         h ^= 0xFF;
         h *= 1099511628211ull;
@@ -200,81 +205,312 @@ static uint64_t merge_hash(const std::string& a, const std::string& b) {
     return h;
 }
 
-std::vector<std::string> Tokenizer::bpe(const std::string& piece) const {
-    // piece is in the remapped byte alphabet; one symbol per codepoint (= byte)
-    std::vector<std::string> syms;
-    for (size_t i = 0; i < piece.size();) {
-        std::string one;
-        utf8_encode(one, utf8_next(piece, i));
-        syms.push_back(std::move(one));
+struct BpeSym {
+    size_t off;
+    size_t len;
+    int32_t prev;
+    int32_t next;
+    int64_t pair_rank;
+    uint32_t ver;
+};
+
+struct BpeHeapItem {
+    int64_t rank;
+    int32_t left;
+    int32_t right;
+    uint32_t ver_l;
+    uint32_t ver_r;
+};
+
+// Zero-allocation contiguous-span BPE over a remapped UTF-8 piece.
+// Every merged pair is strictly adjacent in `piece`, so its bytes remain contiguous.
+static void run_bpe_syms(const std::unordered_map<uint64_t, int32_t>& merge_rank,
+                         std::string_view piece,
+                         std::vector<BpeSym>& syms,
+                         std::vector<BpeHeapItem>& heap_buf) {
+    syms.clear();
+    const size_t psize = piece.size();
+    for (size_t i = 0; i < psize;) {
+        const size_t start = i;
+        (void)utf8_next(piece, i);
+        const int32_t idx = int32_t(syms.size());
+        syms.push_back({start, i - start, idx - 1, idx + 1, INT64_MAX, 1u});
+    }
+    const size_t n = syms.size();
+    if (n == 0) return;
+    syms[n - 1].next = -1;
+    if (n < 2 || merge_rank.empty()) return;
+
+    auto find_rank = [&](int32_t a, int32_t b) -> int64_t {
+        const BpeSym& sa = syms[size_t(a)];
+        const BpeSym& sb = syms[size_t(b)];
+        auto it = merge_rank.find(merge_hash(
+            std::string_view(piece.data() + sa.off, sa.len),
+            std::string_view(piece.data() + sb.off, sb.len)));
+        return (it != merge_rank.end()) ? int64_t(it->second) : INT64_MAX;
+    };
+
+    if (n <= 64) {
+        for (size_t i = 0; i + 1 < n; i++) {
+            syms[i].pair_rank = find_rank(int32_t(i), int32_t(i + 1));
+        }
+        while (true) {
+            int64_t best = INT64_MAX;
+            int32_t bi = -1;
+            for (int32_t cur = 0; cur >= 0; cur = syms[size_t(cur)].next) {
+                const int64_t rk = syms[size_t(cur)].pair_rank;
+                if (rk < best) {
+                    best = rk;
+                    bi = cur;
+                }
+            }
+            if (bi < 0) break;
+            BpeSym& sl = syms[size_t(bi)];
+            const int32_t ri = sl.next;
+            BpeSym& sr = syms[size_t(ri)];
+            sl.len += sr.len;
+            const int32_t rr = sr.next;
+            sl.next = rr;
+            sr.prev = -2;
+            sr.next = -2;
+            sr.pair_rank = INT64_MAX;
+            if (rr >= 0) syms[size_t(rr)].prev = bi;
+            const int32_t p = sl.prev;
+            if (p >= 0) syms[size_t(p)].pair_rank = find_rank(p, bi);
+            sl.pair_rank = (rr >= 0) ? find_rank(bi, rr) : INT64_MAX;
+        }
+        return;
     }
 
-    while (syms.size() >= 2) {
-        int64_t best = INT64_MAX;
-        size_t bi = SIZE_MAX;
-        for (size_t k = 0; k + 1 < syms.size(); k++) {
-            auto it = merge_rank.find(merge_hash(syms[k], syms[k + 1]));
-            if (it != merge_rank.end() && it->second < best) {
-                best = it->second;
-                bi = k;
+    // Large-piece O(L log L) lazy min-heap preserving leftmost tie-breaking.
+    auto heap_cmp = [](const BpeHeapItem& a, const BpeHeapItem& b) {
+        if (a.rank != b.rank) return a.rank > b.rank;
+        return a.left > b.left;
+    };
+    heap_buf.clear();
+    for (int32_t i = 0; i + 1 < int32_t(n); i++) {
+        const int64_t rk = find_rank(i, i + 1);
+        if (rk != INT64_MAX) {
+            heap_buf.push_back({rk, i, i + 1, 1u, 1u});
+        }
+    }
+    std::make_heap(heap_buf.begin(), heap_buf.end(), heap_cmp);
+    while (!heap_buf.empty()) {
+        std::pop_heap(heap_buf.begin(), heap_buf.end(), heap_cmp);
+        const BpeHeapItem item = heap_buf.back();
+        heap_buf.pop_back();
+        BpeSym& sl = syms[size_t(item.left)];
+        BpeSym& sr = syms[size_t(item.right)];
+        if (sl.ver != item.ver_l || sr.ver != item.ver_r || sl.next != item.right) {
+            continue;
+        }
+        sl.len += sr.len;
+        sl.ver++;
+        const int32_t rr = sr.next;
+        sl.next = rr;
+        sr.ver = 0u;
+        sr.prev = -2;
+        sr.next = -2;
+        if (rr >= 0) syms[size_t(rr)].prev = item.left;
+
+        const int32_t p = sl.prev;
+        if (p >= 0) {
+            const int64_t rk = find_rank(p, item.left);
+            if (rk != INT64_MAX) {
+                heap_buf.push_back({rk, p, item.left, syms[size_t(p)].ver, sl.ver});
+                std::push_heap(heap_buf.begin(), heap_buf.end(), heap_cmp);
             }
         }
-        if (bi == SIZE_MAX) break;
-        syms[bi] = syms[bi] + syms[bi + 1];
-        syms.erase(syms.begin() + bi + 1);
+        if (rr >= 0) {
+            const int64_t rk = find_rank(item.left, rr);
+            if (rk != INT64_MAX) {
+                heap_buf.push_back({rk, item.left, rr, sl.ver, syms[size_t(rr)].ver});
+                std::push_heap(heap_buf.begin(), heap_buf.end(), heap_cmp);
+            }
+        }
     }
-    return syms;
+}
+
+static void bpe_into(const Tokenizer& self,
+                     const std::string& remapped,
+                     std::vector<int32_t>& out,
+                     std::string& tmp_key,
+                     std::vector<BpeSym>& syms,
+                     std::vector<BpeHeapItem>& heap_buf) {
+    run_bpe_syms(self.merge_rank, remapped, syms, heap_buf);
+    if (syms.empty()) return;
+    for (int32_t cur = 0; cur >= 0; cur = syms[size_t(cur)].next) {
+        const BpeSym& s = syms[size_t(cur)];
+        tmp_key.assign(remapped.data() + s.off, s.len);
+        auto it = self.vocab.find(tmp_key);
+        if (it != self.vocab.end()) out.push_back(it->second);
+    }
+}
+
+static void encode_plain_view(const Tokenizer& self,
+                              std::string_view text,
+                              std::vector<int32_t>& out,
+                              std::string& remapped,
+                              std::string& tmp_key,
+                              std::vector<BpeSym>& syms,
+                              std::vector<BpeHeapItem>& heap_buf) {
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        const size_t len = next_piece_len(text, i);
+        byte_remap_into(std::string_view(text.data() + i, len), remapped);
+        i += len;
+        auto it = self.vocab.find(remapped);
+        if (it != self.vocab.end()) {  // ignore_merges = true
+            out.push_back(it->second);
+            continue;
+        }
+        bpe_into(self, remapped, out, tmp_key, syms, heap_buf);
+    }
+}
+
+std::vector<std::string> Tokenizer::bpe(const std::string& piece) const {
+    std::vector<BpeSym> syms;
+    std::vector<BpeHeapItem> heap_buf;
+    run_bpe_syms(merge_rank, piece, syms, heap_buf);
+    std::vector<std::string> out;
+    if (syms.empty()) return out;
+    for (int32_t cur = 0; cur >= 0; cur = syms[size_t(cur)].next) {
+        const BpeSym& s = syms[size_t(cur)];
+        out.emplace_back(piece.data() + s.off, s.len);
+    }
+    return out;
 }
 
 // ---- encode / decode -----------------------------------------------------------
 
 void Tokenizer::encode_plain(const std::string& text, std::vector<int32_t>& out) const {
     if (text.empty()) return;
-    for (const auto& piece : pre_tokenize(text)) {
-        std::string remapped = byte_remap(piece);
-        auto it = vocab.find(remapped);
-        if (it != vocab.end()) {  // ignore_merges = true
-            out.push_back(it->second);
-            continue;
+    std::string remapped;
+    std::string tmp_key;
+    std::vector<BpeSym> syms;
+    std::vector<BpeHeapItem> heap_buf;
+    remapped.reserve(128);
+    tmp_key.reserve(64);
+    syms.reserve(64);
+    encode_plain_view(*this, text, out, remapped, tmp_key, syms, heap_buf);
+}
+
+void Tokenizer::encode_append(const std::string& text, bool allow_special,
+                              std::vector<int32_t>& out) const {
+    if (text.empty()) return;
+    const size_t want = out.size() + text.size() / 4 + 8;
+    if (out.capacity() < want) out.reserve(want);
+
+    std::string remapped;
+    std::string tmp_key;
+    std::vector<BpeSym> syms;
+    std::vector<BpeHeapItem> heap_buf;
+    remapped.reserve(128);
+    tmp_key.reserve(64);
+    syms.reserve(64);
+
+    if (!allow_special || special.empty()) {
+        encode_plain_view(*this, text, out, remapped, tmp_key, syms, heap_buf);
+        return;
+    }
+
+    // Build compact first-byte-bucketed table sorted by descending length per bucket.
+    struct SpecialEntry {
+        std::string_view tok;
+        int32_t id;
+    };
+    std::array<uint32_t, 256> counts{};
+    size_t total_special = 0;
+    for (const auto& [tok, id] : special) {
+        if (tok.empty()) continue;
+        counts[static_cast<unsigned char>(tok[0])]++;
+        total_special++;
+    }
+    if (total_special == 0) {
+        encode_plain_view(*this, text, out, remapped, tmp_key, syms, heap_buf);
+        return;
+    }
+
+    std::array<uint32_t, 257> offsets{};
+    std::array<uint8_t, 256> has_first{};
+    int single_first = -1;
+    uint32_t distinct_first = 0;
+    for (size_t b = 0; b < 256; b++) {
+        offsets[b + 1] = offsets[b] + counts[b];
+        if (counts[b] > 0) {
+            has_first[b] = 1;
+            single_first = int(b);
+            distinct_first++;
         }
-        for (const auto& tok : bpe(remapped)) {
-            auto it2 = vocab.find(tok);
-            if (it2 != vocab.end()) out.push_back(it2->second);
+    }
+    if (distinct_first != 1) single_first = -1;
+
+    std::vector<SpecialEntry> entries(total_special);
+    std::array<uint32_t, 256> fill{};
+    for (const auto& [tok, id] : special) {
+        if (tok.empty()) continue;
+        const unsigned char c0 = static_cast<unsigned char>(tok[0]);
+        entries[offsets[c0] + fill[c0]++] = {tok, id};
+    }
+    for (size_t b = 0; b < 256; b++) {
+        if (counts[b] > 1) {
+            auto beg = entries.begin() + offsets[b];
+            auto end = entries.begin() + offsets[b + 1];
+            std::sort(beg, end, [](const SpecialEntry& x, const SpecialEntry& y) {
+                return x.tok.size() > y.tok.size();
+            });
         }
+    }
+
+    // Single-pass scan matching leftmost, longest special token at each position.
+    const char* data = text.data();
+    const size_t n = text.size();
+    size_t cursor = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (single_first >= 0) {
+            const void* p = std::memchr(data + i, single_first, n - i);
+            if (!p) break;
+            i = size_t(static_cast<const char*>(p) - data);
+        } else {
+            while (i < n && !has_first[static_cast<unsigned char>(data[i])]) i++;
+            if (i >= n) break;
+        }
+        const unsigned char c0 = static_cast<unsigned char>(data[i]);
+        const uint32_t b0 = offsets[c0];
+        const uint32_t b1 = offsets[c0 + 1];
+        const size_t rem = n - i;
+        bool matched = false;
+        for (uint32_t k = b0; k < b1; k++) {
+            const SpecialEntry& e = entries[k];
+            if (e.tok.size() <= rem &&
+                (e.tok.size() == 1 ||
+                 std::memcmp(data + i + 1, e.tok.data() + 1, e.tok.size() - 1) == 0)) {
+                if (i > cursor) {
+                    encode_plain_view(*this, std::string_view(data + cursor, i - cursor),
+                                      out, remapped, tmp_key, syms, heap_buf);
+                }
+                out.push_back(e.id);
+                i += e.tok.size();
+                cursor = i;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) i++;
+    }
+    if (cursor < n) {
+        encode_plain_view(*this, std::string_view(data + cursor, n - cursor),
+                          out, remapped, tmp_key, syms, heap_buf);
     }
 }
 
-std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
+std::vector<int32_t> Tokenizer::encode(const std::string& text, bool allow_special) const {
     std::vector<int32_t> out;
-    struct Hit { size_t pos, len; int32_t id; };
-    std::vector<Hit> hits;
-    for (const auto& [tok, id] : special) {
-        if (tok.empty()) continue;
-        size_t pos = 0;
-        while ((pos = text.find(tok, pos)) != std::string::npos) {
-            hits.push_back({pos, tok.size(), id});
-            pos += tok.size();
-        }
-    }
-    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
-        if (a.pos != b.pos) return a.pos < b.pos;
-        return a.len > b.len;
-    });
-    std::vector<Hit> kept;
-    size_t last_end = 0;
-    for (const auto& h : hits) {
-        if (h.pos < last_end) continue;
-        kept.push_back(h);
-        last_end = h.pos + h.len;
-    }
-
-    size_t cursor = 0;
-    for (const auto& h : kept) {
-        encode_plain(text.substr(cursor, h.pos - cursor), out);
-        out.push_back(h.id);
-        cursor = h.pos + h.len;
-    }
-    encode_plain(text.substr(cursor, text.size() - cursor), out);
+    if (text.empty()) return out;
+    out.reserve(text.size() / 4 + 8);
+    encode_append(text, allow_special, out);
     return out;
 }
 
@@ -379,7 +615,8 @@ Tokenizer Tokenizer::from_gguf(const GgufFile& g) {
             const std::string& m = merges[rank];
             size_t sp = m.find(' ');
             if (sp == std::string::npos) continue;
-            t.merge_rank[merge_hash(m.substr(0, sp), m.substr(sp + 1))] = int32_t(rank);
+            const std::string_view mv(m);
+            t.merge_rank[merge_hash(mv.substr(0, sp), mv.substr(sp + 1))] = int32_t(rank);
         }
     }
 

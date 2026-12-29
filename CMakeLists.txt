@@ -10,6 +10,7 @@ endif()
 
 # CUDA is optional: enable with -DF8_WITH_CUDA=ON once the toolkit is installed.
 option(F8_WITH_CUDA "Build CUDA kernels" OFF)
+option(F8_AVX512 "Enable AVX-512 on MSVC" ON)
 
 find_package(Threads REQUIRED)
 
@@ -33,7 +34,8 @@ add_library(f8_common STATIC
 )
 target_include_directories(f8_common PUBLIC src)
 target_compile_options(f8_common PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/O2 /arch:AVX512 /EHsc /Zc:__cplusplus>
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<BOOL:${F8_AVX512}>>:/O2 /Ob3 /Oi /Ot /Gw /arch:AVX512 /EHsc /Zc:__cplusplus>
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<NOT:$<BOOL:${F8_AVX512}>>>:/O2 /Ob3 /Oi /Ot /Gw /arch:AVX2 /EHsc /Zc:__cplusplus>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -march=native>
 )
 
@@ -86,7 +88,9 @@ if(F8_WITH_CUDA)
     target_include_directories(f8_cuda PUBLIC src)
     target_link_libraries(f8_cuda PUBLIC f8_common CUDA::cudart)
     target_compile_options(f8_cuda PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:/O2 /arch:AVX512 /EHsc /Zc:__cplusplus>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>,$<BOOL:${F8_AVX512}>>:/O2 /Ob3 /Oi /Ot /Gw /arch:AVX512 /EHsc /Zc:__cplusplus>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>,$<NOT:$<BOOL:${F8_AVX512}>>>:/O2 /Ob3 /Oi /Ot /Gw /arch:AVX2 /EHsc /Zc:__cplusplus>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3 -march=native>
         $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
     )
 
@@ -102,7 +106,7 @@ if(F8_WITH_CUDA)
         tools/flash8_server.cpp
         src/server/http_server.cpp
     )
-    target_link_libraries(flash8_server PRIVATE f8_cuda Threads::Threads ws2_32)
+    target_link_libraries(flash8_server PRIVATE f8_cuda Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)
 
-    message(STATUS "CUDA enabled for sm_89")
+    message(STATUS "CUDA enabled for sm_${CMAKE_CUDA_ARCHITECTURES}")
 endif()

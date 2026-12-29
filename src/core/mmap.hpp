@@ -1,5 +1,5 @@
 #pragma once
-// Read-only memory mapping (Windows). Files can exceed available RAM: the OS
+// Read-only memory mapping (Windows + POSIX). Files can exceed available RAM: the OS
 // pages in only what we touch, which is the basis of the NVMe tier.
 
 #include <cstdint>
@@ -24,8 +24,12 @@ public:
 private:
     uint8_t* data_ = nullptr;
     uint64_t size_ = 0;
+#ifdef _WIN32
     void* file_handle_ = nullptr;   // HANDLE
     void* map_handle_ = nullptr;    // HANDLE
+#else
+    int fd_ = -1;
+#endif
 };
 
 }  // namespace f8
