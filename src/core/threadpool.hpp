@@ -118,10 +118,17 @@ private:
             uint64_t cur = epoch_.load(std::memory_order_acquire);
             uint32_t spins = 0;
             while (cur == seen) {
-                if (spins < 250000) {
+#ifdef _WIN32
+                constexpr uint32_t kSpinLimit = 250000;
+                constexpr uint32_t kYieldLimit = 300000;
+#else
+                constexpr uint32_t kSpinLimit = 30000;
+                constexpr uint32_t kYieldLimit = 45000;
+#endif
+                if (spins < kSpinLimit) {
                     cpu_pause();
                     spins++;
-                } else if (spins < 300000) {
+                } else if (spins < kYieldLimit) {
                     std::this_thread::yield();
                     spins++;
                 } else {

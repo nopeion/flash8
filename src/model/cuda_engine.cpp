@@ -1606,9 +1606,19 @@ struct Qwen4CudaEngine::Impl {
             budget_b = std::min(budget_b, size_t(ecfg.max_moe_cache_mib) << 20);
         }
 
-        // Reserve hot VRAM slots for blk.40 MTP (runs 2x serially per cycle -> highest ROI/MiB!)
+        size_t all_trunk_exp_bytes = 0;
+        for (uint32_t il = 0; il < cfg.n_layers; il++) {
+            all_trunk_exp_bytes += size_t(cfg.moe.n_experts) * d_blocks[il].exp_total_bytes;
+        }
+
+        // Reserve hot VRAM slots for blk.40 MTP (runs 2x serially per cycle -> highest ROI/MiB!).
+        // When all trunk layers + all MTP experts fit in VRAM (e.g. 24 GB L4/3090/4090), give MTP all 256 slots too!
         if (mtp_ready && d_mtp_block.exp_total_bytes > 0 && budget_b > (512ull << 20)) {
             uint32_t want_mtp = 64u;
+            const size_t full_mtp_bytes = size_t(cfg.moe.n_experts) * d_mtp_block.exp_total_bytes;
+            if (all_trunk_exp_bytes + full_mtp_bytes <= budget_b) {
+                want_mtp = cfg.moe.n_experts;
+            }
             if (const char* em = std::getenv("F8_MTP_SLOTS")) {
                 int v = std::atoi(em);
                 if (v >= 0 && v <= 256) want_mtp = uint32_t(v);
@@ -1682,6 +1692,59 @@ struct Qwen4CudaEngine::Impl {
         }
         st.slots_per_layer = cfg.n_layers ? (total_cached / cfg.n_layers) : 0;
         st.cached_experts_total = total_cached;
+
+        // Preload 100% of experts sequentially into VRAM for any layer whose full expert table fits
+        // (e.g. 24 GB L4/3090/4090 -> 100.0% VRAM hit rate from Token #1, zero cold mmap page faults!).
+        auto preload_full_layer = [&](LayerMoeCache& mc, const Qwen4BlockWeights& b, const DeviceBlock& db) -> uint32_t {
+            if (mc.n_slots < cfg.moe.n_experts || !mc.d_pool) return 0u;
+            const auto* g_base = static_cast<const uint8_t*>(b.ffn_gate_exps.data);
+            const auto* u_base = static_cast<const uint8_t*>(b.ffn_up_exps.data);
+            const auto* d_base = static_cast<const uint8_t*>(b.ffn_down_exps.data);
+            for (uint32_t eid = 0; eid < cfg.moe.n_experts; eid++) {
+                uint8_t* dst = mc.d_pool + size_t(eid) * db.exp_total_bytes;
+                const uint8_t* src_g = g_base + size_t(eid) * db.exp_gate_bytes;
+                const uint8_t* src_u = u_base + size_t(eid) * db.exp_up_bytes;
+                const uint8_t* src_d = d_base + size_t(eid) * db.exp_down_bytes;
+                if (db.exp_total_bytes <= h_promote_cap) {
+                    const uint32_t ridx = promote_ring_idx++ % kPromoteRing;
+                    CUDA_OK(cudaEventSynchronize(promote_ev[ridx]));
+                    uint8_t* buf = h_promote_ring[ridx];
+                    std::memcpy(buf, src_g, db.exp_gate_bytes);
+                    std::memcpy(buf + db.exp_gate_bytes, src_u, db.exp_up_bytes);
+                    std::memcpy(buf + db.exp_gate_bytes + db.exp_up_bytes, src_d, db.exp_down_bytes);
+                    CUDA_OK(cudaMemcpyAsync(dst, buf, db.exp_total_bytes,
+                                            cudaMemcpyHostToDevice, copy_stream));
+                    CUDA_OK(cudaEventRecord(promote_ev[ridx], copy_stream));
+                } else {
+                    CUDA_OK(cudaMemcpy(dst, src_g, db.exp_gate_bytes, cudaMemcpyHostToDevice));
+                    CUDA_OK(cudaMemcpy(dst + db.exp_gate_bytes, src_u, db.exp_up_bytes, cudaMemcpyHostToDevice));
+                    CUDA_OK(cudaMemcpy(dst + db.exp_gate_bytes + db.exp_up_bytes, src_d, db.exp_down_bytes, cudaMemcpyHostToDevice));
+                }
+                mc.expert_to_slot[eid] = int32_t(eid);
+                mc.slot_to_expert[eid] = int32_t(eid);
+                mc.freq[eid] = 1u;
+            }
+            mc.next_free_slot = cfg.moe.n_experts;
+            return cfg.moe.n_experts;
+        };
+
+        uint32_t preloaded_layers = 0u;
+        uint32_t preloaded_exps = 0u;
+        Timer t_pre;
+        for (uint32_t il = 0; il < cfg.n_layers; il++) {
+            uint32_t n = preload_full_layer(moe_cache[il], m.blocks[il], d_blocks[il]);
+            if (n > 0u) { preloaded_layers++; preloaded_exps += n; }
+        }
+        if (mtp_ready) {
+            uint32_t n = preload_full_layer(mtp_moe_cache, m.blocks[cfg.n_layers], d_mtp_block);
+            if (n > 0u) { preloaded_layers++; preloaded_exps += n; }
+        }
+        if (preloaded_exps > 0u) {
+            CUDA_OK(cudaStreamSynchronize(copy_stream));
+            printf("[flash8] preloaded 100%% VRAM experts (%u layers, %u experts) in %.0f ms\n",
+                   preloaded_layers, preloaded_exps, t_pre.ms());
+            fflush(stdout);
+        }
 
         CUDA_OK(cudaMemGetInfo(&free_b, &total_b));
         st.vram_free_bytes = free_b;
@@ -4819,6 +4882,10 @@ bool Qwen4CudaEngine::load_moe_profile(const std::string& file_path) {
         if (!read_all(&cnt, sizeof(cnt)) || cnt > cfg.moe.n_experts) return false;
         pairs.resize(cnt);
         if (!read_all(pairs.data(), size_t(cnt) * sizeof(Pair))) return false;
+        // If all experts of this layer are already 100% preloaded in VRAM, preserve them intact!
+        if (mc.n_slots >= cfg.moe.n_experts && mc.next_free_slot >= cfg.moe.n_experts) {
+            return true;
+        }
         uint32_t max_f = 0u;
         for (const auto& p : pairs) {
             if (p.eid >= cfg.moe.n_experts) return false;
