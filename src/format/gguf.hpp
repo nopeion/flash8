@@ -92,28 +92,30 @@ struct TensorInfo {
     std::string name;
     std::vector<uint64_t> dims;  // ne[0..n_dims-1], row-major ggml order
     uint32_t type = 0;
-    uint64_t offset = 0;  // relative to data section start
+    uint32_t shard = 0; // shard index inside GgufFile::files_
+    uint64_t offset = 0;  // relative to shard data section start
     uint64_t size = 0;    // bytes of tensor payload
 };
 
 class GgufFile {
 public:
-    explicit GgufFile(const std::string& path);
+    explicit GgufFile(const std::string& path, const std::string& ple_override_path = "");
 
     const std::map<std::string, GgufValue>& kvs() const { return kvs_; }
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
     const TensorInfo* find_tensor(const std::string& name) const;
     const uint8_t* tensor_data(const TensorInfo& t) const {
-        return file_.data() + data_base_ + t.offset;
+        return files_[t.shard].data() + data_bases_[t.shard] + t.offset;
     }
-    uint64_t data_base() const { return data_base_; }
+    uint64_t data_base() const { return data_bases_.empty() ? 0 : data_bases_[0]; }
+    uint32_t shard_count() const { return uint32_t(files_.size()); }
     std::string arch() const;  // general.architecture, empty if missing
 
 private:
-    MappedFile file_;
+    std::vector<MappedFile> files_;
+    std::vector<uint64_t> data_bases_;
     std::map<std::string, GgufValue> kvs_;
     std::vector<TensorInfo> tensors_;
-    uint64_t data_base_ = 0;
 
     struct Cursor {
         const uint8_t* p;
@@ -132,7 +134,7 @@ private:
             return s;
         }
     };
-    void parse();
+    void parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_existing);
 };
 
 // helpers to pull common KV shapes

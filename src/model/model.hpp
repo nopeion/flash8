@@ -98,7 +98,8 @@ struct Qwen4Model {
 
     std::vector<Qwen4BlockWeights> blocks;  // size = n_layers_all()
 
-    static Qwen4Model load(const std::string& gguf_path, bool load_tokenizer = true);
+    static Qwen4Model load(const std::string& gguf_path, bool load_tokenizer = true,
+                           const std::string& ple_path = "");
 };
 
 // CPU reference sequence state (supports arbitrary context up to max_ctx).

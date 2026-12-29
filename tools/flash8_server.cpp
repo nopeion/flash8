@@ -60,12 +60,14 @@ static void usage() {
             "  --moe-profile <path> persistent warm MoE cache profile file\n"
             "  --no-moe-profile     disable auto warm MoE cache profile load/save\n"
             "  --api-key <secret>   require Authorization: Bearer <secret> (or F8_API_KEY env)\n"
+            "  --ple <path>         external PLE/Engram GGUF table override (or F8_PLE_PATH env)\n"
             "  --no-think           disable <think> prefix by default\n");
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) { usage(); return 1; }
     std::string model_path;
+    std::string ple_path;
     CudaEngineConfig ecfg;
     ServerConfig scfg;
 
@@ -117,6 +119,8 @@ int main(int argc, char** argv) {
             scfg.moe_profile_path.clear();
         } else if (a == "--api-key" && i + 1 < argc) {
             scfg.api_key = argv[++i];
+        } else if (a == "--ple" && i + 1 < argc) {
+            ple_path = argv[++i];
         } else if (a == "--no-think") {
             scfg.enable_thinking = false;
         } else if (a == "-h" || a == "--help") {
@@ -133,13 +137,26 @@ int main(int argc, char** argv) {
             scfg.api_key = env_key;
         }
     }
+    if (ple_path.empty()) {
+        if (const char* env_ple = std::getenv("F8_PLE_PATH"); env_ple && env_ple[0] != '\0') {
+            ple_path = env_ple;
+        }
+    }
 
     try {
         Timer t0;
         printf("[flash8] loading %s ...\n", model_path.c_str());
+        if (!ple_path.empty()) {
+            printf("[flash8] external PLE/Engram table: %s\n", ple_path.c_str());
+        }
         fflush(stdout);
-        Qwen4Model model = Qwen4Model::load(model_path, true);
-        printf("[flash8] GGUF parsed in %.0f ms\n%s", t0.ms(), describe(model.cfg).c_str());
+        Qwen4Model model = Qwen4Model::load(model_path, true, ple_path);
+        const TypeLayout* ple_lay = model.per_layer_token_embd.valid()
+            ? ggml_layout(model.per_layer_token_embd.type) : nullptr;
+        printf("[flash8] GGUF parsed in %.0f ms (shards=%u, engram=%s)\n%s",
+               t0.ms(), model.gguf->shard_count(),
+               ple_lay ? ple_lay->name : "none",
+               describe(model.cfg).c_str());
 
         Timer t1;
         Qwen4CudaEngine engine(model, ecfg);

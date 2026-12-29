@@ -12,21 +12,37 @@
 using namespace f8;
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: bench_cuda <model.gguf> [max_ctx] [n_gen] [cpu_threads] [mtp_depth] [headroom_mib]\n");
+    std::string ple_path;
+    if (const char* env_ple = std::getenv("F8_PLE_PATH"); env_ple && env_ple[0] != '\0') {
+        ple_path = env_ple;
+    }
+    std::vector<std::string> pos_args;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--ple" && i + 1 < argc) {
+            ple_path = argv[++i];
+        } else {
+            pos_args.push_back(a);
+        }
+    }
+    if (pos_args.empty()) {
+        fprintf(stderr, "usage: bench_cuda <model.gguf> [max_ctx] [n_gen] [cpu_threads] [mtp_depth] [headroom_mib] [--ple <engram.gguf>]\n");
         return 1;
     }
-    const std::string path = argv[1];
-    const uint32_t max_ctx = argc >= 3 ? uint32_t(std::atoi(argv[2])) : 262144;
-    const int n_gen = argc >= 4 ? std::atoi(argv[3]) : 128;
-    const uint32_t cpu_threads = argc >= 5 ? uint32_t(std::atoi(argv[4])) : 12;
-    const uint32_t mtp_depth = argc >= 6 ? uint32_t(std::atoi(argv[5])) : 2;
-    const uint32_t headroom_mib = argc >= 7 ? uint32_t(std::atoi(argv[6])) : 830;
+    const std::string path = pos_args[0];
+    const uint32_t max_ctx = pos_args.size() >= 2 ? uint32_t(std::atoi(pos_args[1].c_str())) : 262144;
+    const int n_gen = pos_args.size() >= 3 ? std::atoi(pos_args[2].c_str()) : 128;
+    const uint32_t cpu_threads = pos_args.size() >= 4 ? uint32_t(std::atoi(pos_args[3].c_str())) : 12;
+    const uint32_t mtp_depth = pos_args.size() >= 5 ? uint32_t(std::atoi(pos_args[4].c_str())) : 2;
+    const uint32_t headroom_mib = pos_args.size() >= 6 ? uint32_t(std::atoi(pos_args[5].c_str())) : 830;
 
     try {
         Timer t_load;
-        Qwen4Model m = Qwen4Model::load(path, true);
-        printf("GGUF mmap+parse: %.1f ms\n", t_load.ms());
+        Qwen4Model m = Qwen4Model::load(path, true, ple_path);
+        const TypeLayout* ple_lay = m.per_layer_token_embd.valid()
+            ? ggml_layout(m.per_layer_token_embd.type) : nullptr;
+        printf("GGUF mmap+parse: %.1f ms (shards=%u, engram=%s)\n",
+               t_load.ms(), m.gguf->shard_count(), ple_lay ? ple_lay->name : "none");
 
         CudaEngineConfig ecfg;
         ecfg.max_ctx = max_ctx;

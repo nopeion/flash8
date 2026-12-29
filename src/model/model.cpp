@@ -120,9 +120,10 @@ void hc_mix_q(const Qwen4HcWeights& w, const ModelConfig& cfg,
 
 }  // namespace
 
-Qwen4Model Qwen4Model::load(const std::string& gguf_path, bool load_tokenizer) {
+Qwen4Model Qwen4Model::load(const std::string& gguf_path, bool load_tokenizer,
+                            const std::string& ple_path) {
     Qwen4Model m;
-    m.gguf = std::make_unique<GgufFile>(gguf_path);
+    m.gguf = std::make_unique<GgufFile>(gguf_path, ple_path);
     const GgufFile& g = *m.gguf;
     m.cfg = load_config(g);
     if (load_tokenizer) {

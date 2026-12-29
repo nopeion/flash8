@@ -2,6 +2,10 @@
 
 #include "core/common.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+
 namespace f8 {
 
 const TypeLayout* ggml_layout(uint32_t type) {
@@ -29,7 +33,69 @@ const TypeLayout* ggml_layout(uint32_t type) {
     return nullptr;
 }
 
-GgufFile::GgufFile(const std::string& path) : file_(path) { parse(); }
+namespace {
+
+std::string derive_split_path(const std::string& first_path, uint32_t idx_1based,
+                              uint32_t split_count) {
+    char expected_tail[48];
+    snprintf(expected_tail, sizeof(expected_tail), "-00001-of-%05u.gguf", split_count);
+    const std::string tail(expected_tail);
+    if (first_path.size() >= tail.size() &&
+        first_path.compare(first_path.size() - tail.size(), tail.size(), tail) == 0) {
+        char new_tail[48];
+        snprintf(new_tail, sizeof(new_tail), "-%05u-of-%05u.gguf", idx_1based, split_count);
+        return first_path.substr(0, first_path.size() - tail.size()) + new_tail;
+    }
+    // Generic fallback: locate "-00001-of-" anywhere near the end of the path.
+    const std::string marker = "-00001-of-";
+    const size_t pos = first_path.rfind(marker);
+    if (pos != std::string::npos) {
+        char repl[24];
+        snprintf(repl, sizeof(repl), "-%05u-of-", idx_1based);
+        return first_path.substr(0, pos) + repl + first_path.substr(pos + marker.size());
+    }
+    return "";
+}
+
+}  // namespace
+
+GgufFile::GgufFile(const std::string& path, const std::string& ple_override_path) {
+    files_.emplace_back(path);
+    data_bases_.push_back(0);
+    parse_shard(0, /*load_kvs=*/true, /*replace_existing=*/false);
+
+    const uint64_t split_count = kv_u64(*this, "split.count", 1);
+    const uint64_t split_no = kv_u64(*this, "split.no", 0);
+    if (split_count > 1) {
+        F8_CHECK(split_no == 0,
+                 "gguf: pass the first split shard (-00001-of-NNNNN.gguf), got split.no=" +
+                 std::to_string(split_no));
+        for (uint32_t s = 2; s <= uint32_t(split_count); s++) {
+            const std::string spath = derive_split_path(path, s, uint32_t(split_count));
+            F8_CHECK(!spath.empty(), "gguf: cannot derive split shard path from " + path);
+            std::error_code ec;
+            if (!std::filesystem::exists(spath, ec)) {
+                if (!ple_override_path.empty()) {
+                    // Matches llama.cpp --ple behavior: sibling shard may be omitted when
+                    // an external per-layer embedding (Engram) table is supplied.
+                    continue;
+                }
+                F8_CHECK(false, "gguf: missing split shard file: " + spath);
+            }
+            const uint32_t shard_idx = uint32_t(files_.size());
+            files_.emplace_back(spath);
+            data_bases_.push_back(0);
+            parse_shard(shard_idx, /*load_kvs=*/false, /*replace_existing=*/false);
+        }
+    }
+
+    if (!ple_override_path.empty()) {
+        const uint32_t shard_idx = uint32_t(files_.size());
+        files_.emplace_back(ple_override_path);
+        data_bases_.push_back(0);
+        parse_shard(shard_idx, /*load_kvs=*/false, /*replace_existing=*/true);
+    }
+}
 
 std::string GgufFile::arch() const {
     auto it = kvs_.find("general.architecture");
@@ -48,10 +114,11 @@ uint64_t tensor_nbytes(const TensorInfo& t) {
     return blocks * lay->type_size;
 }
 
-void GgufFile::parse() {
-    const uint8_t* p = file_.data();
-    const uint8_t* end = file_.data() + file_.size();
-    F8_CHECK(file_.size() >= 24, "gguf: file too small");
+void GgufFile::parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_existing) {
+    const MappedFile& mf = files_[shard_idx];
+    const uint8_t* p = mf.data();
+    const uint8_t* end = mf.data() + mf.size();
+    F8_CHECK(mf.size() >= 24, "gguf: file too small");
     F8_CHECK(memcmp(p, "GGUF", 4) == 0, "gguf: bad magic");
     uint32_t version = *reinterpret_cast<const uint32_t*>(p + 4);
     F8_CHECK(version >= 2 && version <= 3, "gguf: unsupported version");
@@ -87,6 +154,7 @@ void GgufFile::parse() {
         return v;
     };
 
+    uint64_t shard_align = 32;
     for (uint64_t i = 0; i < n_kv; i++) {
         std::string key = c.str();
         uint32_t vt = c.u32();
@@ -97,13 +165,17 @@ void GgufFile::parse() {
             v.type = GGUF_ARRAY;
             if (elem_type == GGUF_STRING) {
                 std::vector<std::string> sv;
-                sv.reserve(size_t(n));
-                for (uint64_t j = 0; j < n; j++) sv.push_back(c.str());
-                v.v = std::move(sv);
+                if (load_kvs) sv.reserve(size_t(n));
+                for (uint64_t j = 0; j < n; j++) {
+                    std::string s = c.str();
+                    if (load_kvs) sv.push_back(std::move(s));
+                }
+                if (load_kvs) v.v = std::move(sv);
             } else {
-                v.arr.reserve(size_t(n));
+                if (load_kvs) v.arr.reserve(size_t(n));
                 for (uint64_t j = 0; j < n; j++) {
                     auto elem = read_value(static_cast<GgufType>(elem_type));
+                    if (!load_kvs) continue;
                     if (auto* u = std::get_if<uint64_t>(&elem.v)) {
                         v.arr.push_back(*u);
                     } else if (auto* b = std::get_if<bool>(&elem.v)) {
@@ -115,13 +187,18 @@ void GgufFile::parse() {
                     }
                 }
             }
-            kvs_[std::move(key)] = std::move(v);
+            if (load_kvs) kvs_[std::move(key)] = std::move(v);
         } else {
-            kvs_[std::move(key)] = read_value(static_cast<GgufType>(vt));
+            auto val = read_value(static_cast<GgufType>(vt));
+            if (key == "general.alignment") {
+                if (auto* u = std::get_if<uint64_t>(&val.v); u && *u > 0) shard_align = *u;
+            }
+            if (load_kvs) kvs_[std::move(key)] = std::move(val);
         }
     }
 
-    tensors_.reserve(size_t(n_tensors));
+    std::vector<TensorInfo> shard_tensors;
+    shard_tensors.reserve(size_t(n_tensors));
     for (uint64_t i = 0; i < n_tensors; i++) {
         TensorInfo t;
         t.name = c.str();
@@ -130,21 +207,40 @@ void GgufFile::parse() {
         t.dims.resize(n_dims);
         for (uint32_t d = 0; d < n_dims; d++) t.dims[d] = c.u64();
         t.type = c.u32();
+        t.shard = shard_idx;
         t.offset = c.u64();
         t.size = tensor_nbytes(t);
-        tensors_.push_back(std::move(t));
+        shard_tensors.push_back(std::move(t));
     }
 
-    uint64_t cur = uint64_t(c.p - file_.data());
-    data_base_ = (cur + 31) / 32 * 32;
-    // integrity check: every tensor must land inside the file
+    uint64_t cur = uint64_t(c.p - mf.data());
+    uint64_t base = (cur + shard_align - 1) / shard_align * shard_align;
+    data_bases_[shard_idx] = base;
+
     uint64_t max_end = 0;
-    for (const auto& t : tensors_) {
-        F8_CHECK(t.offset + t.size <= file_.size() - data_base_,
+    for (const auto& t : shard_tensors) {
+        F8_CHECK(t.offset + t.size <= mf.size() - base,
                  "gguf: tensor " + t.name + " overruns file");
         max_end = std::max(max_end, t.offset + t.size);
     }
-    F8_CHECK(data_base_ + max_end <= file_.size(), "gguf: data section overruns file");
+    F8_CHECK(base + max_end <= mf.size(), "gguf: data section overruns file");
+
+    if (!replace_existing) {
+        tensors_.reserve(tensors_.size() + shard_tensors.size());
+        for (auto& t : shard_tensors) tensors_.push_back(std::move(t));
+    } else {
+        for (auto& t : shard_tensors) {
+            bool replaced = false;
+            for (auto& existing : tensors_) {
+                if (existing.name == t.name) {
+                    existing = std::move(t);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) tensors_.push_back(std::move(t));
+        }
+    }
 }
 
 const TensorInfo* GgufFile::find_tensor(const std::string& name) const {
