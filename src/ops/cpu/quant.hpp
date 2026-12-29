@@ -1,7 +1,7 @@
 #pragma once
 // Quantized weight dequantization and fused SIMD GEMV for all GGML types used
 // by Qwen4-35B-A3B GGUF files:
-//   F32, F16, BF16, Q8_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S.
+//   F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S.
 //
 // Weight layout follows GGML/GGUF: a 2D tensor with dims {in, out} has `out`
 // contiguous rows, each of `in` quantized elements (row_bytes = row_nbytes).

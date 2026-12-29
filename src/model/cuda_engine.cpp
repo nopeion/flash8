@@ -48,7 +48,7 @@ struct DeviceTensor {
 };
 
 static inline bool is_wmma_moe_type(uint32_t t) {
-    return t == GGML_IQ3_S || t == GGML_IQ4_XS || t == GGML_Q4_K;
+    return t == GGML_IQ3_S || t == GGML_IQ4_XS || t == GGML_Q4_K || t == GGML_Q5_K;
 }
 
 struct PendingPromote {
