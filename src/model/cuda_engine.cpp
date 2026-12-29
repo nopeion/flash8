@@ -180,7 +180,7 @@ struct Qwen4CudaEngine::Impl {
 
     // FR-Spec draft vocab shortlist for blk.40 (100% lossless, zero extra VRAM, CUDA-Graphable)
     static constexpr uint32_t kMaxShortlistExtra = 4096u;
-    uint32_t mtp_shortlist_prefix = 49152u;
+    uint32_t mtp_shortlist_prefix = 32768u;
     uint32_t* d_shortlist_extra = nullptr;
     uint32_t* d_shortlist_n_extra = nullptr;
     uint32_t* h_shortlist_extra = nullptr;
@@ -295,6 +295,68 @@ struct Qwen4CudaEngine::Impl {
             std::memcpy(dst_v, ram_v_host_pages[sp][pg] + off, kv_row_bytes);
         }
     }
+    bool is_q4_kv = false;
+    void launch_quantize_kv_to_paged(const float* d_k, const float* d_v,
+                                     uint8_t* const* d_k_pages, uint8_t* const* d_v_pages,
+                                     uint32_t start_pos, uint32_t kv_dim, uint32_t B,
+                                     cudaStream_t s, const uint32_t* d_pos_ptr = nullptr) const {
+        if (is_q4_kv) {
+            cu::launch_quantize_q4_0_to_paged(d_k, d_v, d_k_pages, d_v_pages,
+                                              start_pos, kv_dim, uint32_t(kv_row_bytes), B, s, d_pos_ptr);
+        } else {
+            cu::launch_quantize_q8_0_to_paged(d_k, d_v, d_k_pages, d_v_pages,
+                                              start_pos, kv_dim, uint32_t(kv_row_bytes), B, s, d_pos_ptr);
+        }
+    }
+    void launch_quantize_kv_direct_dp(const float* d_k, const float* d_v,
+                                      uint8_t* d_k_direct, uint8_t* d_v_direct,
+                                      const uint32_t* d_slot_ptr, uint32_t kv_dim, uint32_t B,
+                                      cudaStream_t s) const {
+        if (is_q4_kv) {
+            cu::launch_quantize_q4_0_kv_direct_dp(d_k, d_v, d_k_direct, d_v_direct,
+                                                  d_slot_ptr, kv_dim, uint32_t(kv_row_bytes), B, s);
+        } else {
+            cu::launch_quantize_q8_0_kv_direct_dp(d_k, d_v, d_k_direct, d_v_direct,
+                                                  d_slot_ptr, kv_dim, uint32_t(kv_row_bytes), B, s);
+        }
+    }
+    void launch_qsa_attn_kv(const float* d_q, const float* d_gate,
+                            const void* d_k, const void* d_v, float* d_att, uint32_t n_sel,
+                            uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                            cudaStream_t s) const {
+        if (is_q4_kv) {
+            cu::launch_qsa_attn_q4(d_q, d_gate, d_k, d_v, d_att, n_sel, n_heads, n_kv_heads, head_dim, s);
+        } else {
+            cu::launch_qsa_attn_q8(d_q, d_gate, d_k, d_v, d_att, n_sel, n_heads, n_kv_heads, head_dim, s);
+        }
+    }
+    void launch_qsa_attn_kv_causal_batch(const float* d_q, const float* d_gate,
+                                         const void* d_k, const void* d_v, float* d_att,
+                                         uint32_t start_pos, uint32_t B,
+                                         uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                         cudaStream_t s, const uint32_t* d_pos_ptr = nullptr) const {
+        if (is_q4_kv) {
+            cu::launch_qsa_attn_q4_causal_batch(d_q, d_gate, d_k, d_v, d_att, start_pos, B,
+                                                n_heads, n_kv_heads, head_dim, s, d_pos_ptr);
+        } else {
+            cu::launch_qsa_attn_q8_causal_batch(d_q, d_gate, d_k, d_v, d_att, start_pos, B,
+                                                n_heads, n_kv_heads, head_dim, s, d_pos_ptr);
+        }
+    }
+    void launch_qsa_attn_kv_indexed(const float* d_q, const float* d_gate,
+                                    const void* d_k, const void* d_v,
+                                    const uint32_t* d_map, uint32_t map_stride,
+                                    const uint32_t* d_nsel, float* d_att, uint32_t B,
+                                    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                    cudaStream_t s) const {
+        if (is_q4_kv) {
+            cu::launch_qsa_attn_q4_indexed(d_q, d_gate, d_k, d_v, d_map, map_stride, d_nsel,
+                                           d_att, B, n_heads, n_kv_heads, head_dim, s);
+        } else {
+            cu::launch_qsa_attn_q8_indexed(d_q, d_gate, d_k, d_v, d_map, map_stride, d_nsel,
+                                           d_att, B, n_heads, n_kv_heads, head_dim, s);
+        }
+    }
     // Keep up to `gpu_kv_cap` (2056) slots directly in VRAM per sparse layer so
     // short sequences (< 2048) never even copy KV over PCIe!
     uint32_t gpu_kv_cap = 0;
@@ -334,9 +396,11 @@ struct Qwen4CudaEngine::Impl {
     // Hot MoE expert cache in VRAM
     std::vector<LayerMoeCache> moe_cache;
 
-    // Max batch size for chunked prefill (512 on 8 GB, 1024 on >= 15 GB) & MTP speculative verify (<= 4)
+    // Max batch size for chunked prefill (512 on 8 GB, 1024 on >= 15 GB) & MTP speculative verify (B <= 8)
     static constexpr uint32_t kMaxBatchCap = 1024;
-    static constexpr uint32_t kMaxLogitsBatch = 4;
+    static constexpr uint32_t kMaxLogitsBatch = 8;
+    static constexpr uint32_t kMaxSpecDepth = kMaxLogitsBatch - 1u;
+    static constexpr uint32_t kSpecGraphSlots = kMaxSpecDepth;
     uint32_t max_batch = 512;
     uint32_t prefill_batch = 512;
 
@@ -520,22 +584,34 @@ struct Qwen4CudaEngine::Impl {
     float* d_mtp_hnorm = nullptr;
     DeviceHc d_mtp_hc_head;
     static constexpr uint32_t kMtpKvCap = 2048;
-    uint8_t* d_mtp_k_q8 = nullptr;           // [kMtpKvCap * kv_row_bytes]
-    uint8_t* d_mtp_v_q8 = nullptr;           // [kMtpKvCap * kv_row_bytes]
+    size_t mtp_kv_row_bytes = 0;             // blk.40 stays Q8_0 (544 B/row) for crisp drafts
+    uint8_t* d_mtp_k_q8 = nullptr;           // [kMtpKvCap * mtp_kv_row_bytes]
+    uint8_t* d_mtp_v_q8 = nullptr;           // [kMtpKvCap * mtp_kv_row_bytes]
     uint32_t mtp_kv_count = 0;
     float* d_last_h_trunk = nullptr;         // [kMaxLogitsBatch * hc_dim]
     float* d_mtp_eh_in = nullptr;            // [hc * 2 * hidden]
     float* d_mtp_h_cur = nullptr;            // [hc_dim]
     float* d_mtp_res_hc = nullptr;           // [hc_dim]
 
-    // Single 63 MiB S_snap0 + tiny (qkv, ba) replay buffers support MTP depth 1, 2, AND 3!
-    std::vector<float*> d_gdn_S_snap0;       // [n_lin] state after t=0 (63 MiB total!)
-    std::vector<float*> d_gdn_qkv_save;      // [n_lin] saved t=1,t=2 qkv (1.9 MiB total!)
-    std::vector<float*> d_gdn_ba_save;       // [n_lin] saved t=1,t=2 ba (15 KB total!)
-    std::vector<float*> d_gdn_conv_snap[3];  // snap 0, 1, 2 (after t=0, 1, 2)
-    float* d_ple_conv_snap[3] = {nullptr, nullptr, nullptr};
-    std::vector<float*> d_idx_tail_snap[3];
-    int32_t ple_prev_snap[3][4] = {};
+    // Single 63 MiB S_snap0 + compact (qkv, ba) replay buffers support MTP depth 1..7!
+    std::vector<float*> d_gdn_S_snap0;       // [n_lin] state after t=0 (63 MiB total)
+    std::vector<float*> d_gdn_qkv_save;      // [n_lin] saved t=1..6 qkv
+    std::vector<float*> d_gdn_ba_save;       // [n_lin] saved t=1..6 ba
+    std::vector<float*> d_gdn_conv_snaps;    // [n_lin] contiguous [kMaxSpecDepth * gdn_conv_floats]
+    float* d_ple_conv_snap[kMaxSpecDepth] = {};
+    std::vector<float*> d_idx_tail_snaps;    // [n_sparse] contiguous [kMaxSpecDepth * pool_sz * idx_dim]
+    int32_t ple_prev_snap[kMaxSpecDepth][4] = {};
+
+    // Hybrid CPU + PCIe miss split staging pool (8 GB hybrid GPUs only, Basalt rule)
+    static constexpr uint32_t kPcieMissSlots = 6u;
+    uint8_t* d_pcie_miss_pool = nullptr;
+    uint8_t* h_pcie_miss_stage = nullptr;
+    cudaEvent_t ev_pcie_miss = nullptr;
+    cudaEvent_t ev_pcie_miss_done = nullptr;
+    bool pcie_miss_pending = false;
+    bool pcie_miss_done_pending = false;
+    bool use_pcie_split = false;
+    size_t max_pcie_exp_bytes = 0;
 
     // Full-VRAM zero-sync CUDA Graph mode (enabled automatically on >=20 GB GPUs when
     // all 256/256 experts are preloaded with slot == eid; F8_NO_FULL_VRAM_GRAPH disables).
@@ -557,26 +633,26 @@ struct Qwen4CudaEngine::Impl {
     std::vector<cudaGraphExec_t> g1_qsa_ffn_allvram;    // [40] full-VRAM sparse post-attn FFN (B=1)
     cudaGraphExec_t g1_head = nullptr;
     cudaGraphExec_t g1_head_chained = nullptr;
-    std::vector<cudaGraphExec_t> g_spec_gdn_pre[3];     // index bi = B - 2 for B in {2, 3, 4} (incl. Layer 1 PLE+GDN)
-    std::vector<cudaGraphExec_t> g_spec_gdn_chained[3]; // [H2D(d_cpu_y) + hc_combine_add(il-1) + gdn_pre(il)]
-    std::vector<cudaGraphExec_t> g_spec_qsa_direct[3];         // [n_sparse] 0K-2K full sparse layer graph (B=2..4)
-    std::vector<cudaGraphExec_t> g_spec_qsa_direct_chained[3]; // [n_sparse] chained 0K-2K full sparse graph (B=2..4)
-    std::vector<cudaGraphExec_t> g_spec_qsa_sparse[3];         // [n_sparse] 2K-256K full multi-stream sparse graph (B=2..4)
-    std::vector<cudaGraphExec_t> g_spec_qsa_sparse_chained[3]; // [n_sparse] chained 2K-256K multi-stream sparse graph (B=2..4)
-    std::vector<cudaGraphExec_t> g_spec_qsa_hc[3];
-    std::vector<cudaGraphExec_t> g_spec_qsa_hc_chained[3];
-    std::vector<cudaGraphExec_t> g_spec_qsa_qkv[3];
-    std::vector<cudaGraphExec_t> g_spec_qsa_ffn_pre[3];
-    std::vector<cudaGraphExec_t> g_spec_shexp[3];
-    std::vector<cudaGraphExec_t> g_spec_lin_allvram[3];        // [40] full-VRAM zero-sync linear layer (B=2..4)
-    std::vector<cudaGraphExec_t> g_spec_qsa_direct_allvram[3]; // [n_sparse] full-VRAM 0K-2K sparse layer (B=2..4)
-    std::vector<cudaGraphExec_t> g_spec_qsa_sparse_allvram[3]; // [n_sparse] full-VRAM 2K-256K sparse layer (B=2..4)
-    std::vector<cudaGraphExec_t> g_spec_qsa_ffn_allvram[3];    // [40] full-VRAM sparse post-attn FFN (B=2..4)
-    cudaGraphExec_t g_spec_head[3] = {nullptr, nullptr, nullptr};
-    cudaGraphExec_t g_spec_head_chained[3] = {nullptr, nullptr, nullptr};
-    cudaGraphExec_t g_spec_head_topk[3] = {nullptr, nullptr, nullptr};
-    cudaGraphExec_t g_spec_head_topk_chained[3] = {nullptr, nullptr, nullptr};
-    cudaGraphExec_t g_rollback[3] = {nullptr, nullptr, nullptr};
+    std::vector<cudaGraphExec_t> g_spec_gdn_pre[kSpecGraphSlots];            // bi = B - 2 for B in 2..8
+    std::vector<cudaGraphExec_t> g_spec_gdn_chained[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_direct[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_direct_chained[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_sparse[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_sparse_chained[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_hc[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_hc_chained[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_qkv[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_ffn_pre[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_shexp[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_lin_allvram[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_direct_allvram[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_sparse_allvram[kSpecGraphSlots];
+    std::vector<cudaGraphExec_t> g_spec_qsa_ffn_allvram[kSpecGraphSlots];
+    cudaGraphExec_t g_spec_head[kSpecGraphSlots] = {};
+    cudaGraphExec_t g_spec_head_chained[kSpecGraphSlots] = {};
+    cudaGraphExec_t g_spec_head_topk[kSpecGraphSlots] = {};
+    cudaGraphExec_t g_spec_head_topk_chained[kSpecGraphSlots] = {};
+    cudaGraphExec_t g_rollback[kSpecGraphSlots] = {};
     cudaGraphExec_t g_mtp_attn_qkv = nullptr;
     cudaGraphExec_t g_mtp_pre[2] = {nullptr, nullptr};
     cudaGraphExec_t g_mtp_full_pre[2] = {nullptr, nullptr};
@@ -653,6 +729,8 @@ struct Qwen4CudaEngine::Impl {
         if (qsa_copy_ev) cudaEventDestroy(qsa_copy_ev);
         if (emb_ev) cudaEventDestroy(emb_ev);
         if (ple_ev) cudaEventDestroy(ple_ev);
+        if (ev_pcie_miss) cudaEventDestroy(ev_pcie_miss);
+        if (ev_pcie_miss_done) cudaEventDestroy(ev_pcie_miss_done);
         if (copy_stream) cudaStreamDestroy(copy_stream);
         if (stream) cudaStreamDestroy(stream);
         for (void* p : all_d_allocs) cudaFree(p);
@@ -962,7 +1040,7 @@ struct Qwen4CudaEngine::Impl {
     }
 
     uint32_t try_suffix_draft(int32_t cur_tok, uint32_t max_depth,
-                              int32_t d[4], bool& from_3g) {
+                              int32_t d[8], bool& from_3g) {
         ngram_sync_history();
         const uint32_t n = uint32_t(token_history.size());
         if (n < 4u || max_depth < 2u) return 0u;
@@ -1032,7 +1110,7 @@ struct Qwen4CudaEngine::Impl {
         const uint32_t hidden = m.cfg.hidden;
         const size_t emb_rb = row_nbytes(m.token_embd.type, hidden);
         const auto* base = emb_data_ptr();
-        if (B <= 4u) {
+        if (B <= kMaxLogitsBatch) {
             for (uint32_t t = 0; t < B; t++) {
                 dequant_row(m.token_embd.type, base + size_t(toks[t]) * emb_rb,
                             h_emb + size_t(t) * hidden, hidden);
@@ -1080,7 +1158,7 @@ struct Qwen4CudaEngine::Impl {
         int64_t* all_rows = ple_all_rows_buf.data();
         for (uint32_t t = 0; t < B; t++) {
             ple_hash_rows(cfg.ple, toks[t], ple_prev, all_rows + size_t(t) * n_heads);
-            if (save_spec_snaps && t + 1 < B && t < 3) {
+            if (save_spec_snaps && t + 1 < B && t < kMaxSpecDepth) {
                 for (int k = 0; k < 4; k++) ple_prev_snap[t][k] = ple_prev[k];
             }
         }
@@ -1326,7 +1404,7 @@ struct Qwen4CudaEngine::Impl {
                 mtp_shortlist_prefix = std::min<uint32_t>(cfg.vocab, std::max<uint32_t>(1024u, uv));
             }
         } else {
-            mtp_shortlist_prefix = (cfg.vocab > 49152u + kMaxShortlistExtra) ? 49152u : 0u;
+            mtp_shortlist_prefix = (cfg.vocab > 32768u + kMaxShortlistExtra) ? 32768u : 0u;
         }
         if (const char* eom = std::getenv("F8_PREFILL_OFFLOAD_MIN")) {
             int v = std::atoi(eom);
@@ -1364,7 +1442,7 @@ struct Qwen4CudaEngine::Impl {
         g1_shexp.assign(cfg.n_layers, nullptr);
         g1_lin_allvram.assign(cfg.n_layers, nullptr);
         g1_qsa_ffn_allvram.assign(cfg.n_layers, nullptr);
-        for (int bi = 0; bi < 3; bi++) {
+        for (uint32_t bi = 0; bi < kSpecGraphSlots; bi++) {
             g_spec_gdn_pre[bi].assign(cfg.n_layers, nullptr);
             g_spec_gdn_chained[bi].assign(cfg.n_layers, nullptr);
             g_spec_qsa_ffn_pre[bi].assign(cfg.n_layers, nullptr);
@@ -1444,10 +1522,12 @@ struct Qwen4CudaEngine::Impl {
             d_ple_conv = static_cast<float*>(d_alloc(ple_conv_floats * sizeof(float)));
         }
 
-        // 3. Allocate 256K QSA Indexer pooled keys (Q8_0 in VRAM: 85 MiB vs 160 MiB FP16!) + 256K Q8_0 KV in RAM
+        // 3. Allocate 256K QSA Indexer pooled keys (Q8_0 in VRAM) + 256K Q8_0/Q4_0 KV in VRAM or mapped RAM
+        is_q4_kv = (ecfg.kv_type == KvQuantType::Q4_0);
         max_pools = ecfg.max_ctx / pool_sz + 1;
         idx_pool_row_bytes = row_nbytes(GGML_Q8_0, idx_dim);  // 136 B/pool
-        kv_row_bytes = row_nbytes(GGML_Q8_0, kv_dim);         // 544 B
+        kv_row_bytes = row_nbytes(is_q4_kv ? GGML_Q4_0 : GGML_Q8_0, kv_dim);  // 288 B (Q4_0) or 544 B (Q8_0)
+        mtp_kv_row_bytes = row_nbytes(GGML_Q8_0, kv_dim);     // 544 B (Q8_0)
         max_sel_cap = cfg.sparse.indexer_top_k + pool_sz + 4;
         gpu_kv_cap = std::min<uint32_t>(ecfg.max_ctx, max_sel_cap);
         kv_cache_n_pools = (use_kv_cache && gpu_kv_cap >= 512u * pool_sz) ? 512u : 0u;
@@ -1460,7 +1540,7 @@ struct Qwen4CudaEngine::Impl {
         g1_qsa_sparse_chained.assign(n_sparse, nullptr);
         g1_qsa_direct_allvram.assign(n_sparse, nullptr);
         g1_qsa_sparse_allvram.assign(n_sparse, nullptr);
-        for (int bi = 0; bi < 3; bi++) {
+        for (uint32_t bi = 0; bi < kSpecGraphSlots; bi++) {
             g_spec_qsa_direct[bi].assign(n_sparse, nullptr);
             g_spec_qsa_direct_chained[bi].assign(n_sparse, nullptr);
             g_spec_qsa_sparse[bi].assign(n_sparse, nullptr);
@@ -1497,18 +1577,21 @@ struct Qwen4CudaEngine::Impl {
             d_kv_cache_tags[i] = static_cast<uint32_t*>(d_alloc(512u * sizeof(uint32_t)));
         }
 
-        const size_t union_sel_cap = size_t(kMaxLogitsBatch) * max_sel_cap;
+        max_kp_stride = cfg.sparse.indexer_top_k / pool_sz + 4;
+        const size_t qsa_map_cap = size_t(kMaxLogitsBatch) * max_sel_cap;
+        const size_t union_sel_cap = std::max<size_t>(
+            qsa_map_cap,
+            size_t(kMaxLogitsBatch) * max_kp_stride * pool_sz + pool_sz + kMaxLogitsBatch);
         d_k_sel_q8 = static_cast<uint8_t*>(d_alloc(union_sel_cap * kv_row_bytes));
         d_v_sel_q8 = static_cast<uint8_t*>(d_alloc(union_sel_cap * kv_row_bytes));
         h_k_sel_q8 = static_cast<uint8_t*>(h_alloc_pinned(size_t(max_sel_cap) * kv_row_bytes));
         h_v_sel_q8 = static_cast<uint8_t*>(h_alloc_pinned(size_t(max_sel_cap) * kv_row_bytes));
-        d_qsa_map = static_cast<uint32_t*>(d_alloc(union_sel_cap * sizeof(uint32_t)));
+        d_qsa_map = static_cast<uint32_t*>(d_alloc(qsa_map_cap * sizeof(uint32_t)));
         d_qsa_nsel = static_cast<uint32_t*>(d_alloc(size_t(kMaxLogitsBatch) * sizeof(uint32_t)));
         h_qsa_map = static_cast<uint32_t*>(h_alloc_pinned(size_t(kMaxLogitsBatch) * sizeof(uint32_t)));
         h_qsa_nsel = static_cast<uint32_t*>(h_alloc_pinned(size_t(kMaxLogitsBatch) * sizeof(uint32_t)));
         pool_to_u.assign(max_pools, -1);
 
-        max_kp_stride = cfg.sparse.indexer_top_k / pool_sz + 4;
         union_pools.resize(size_t(kMaxLogitsBatch) * max_kp_stride);
         d_pool_to_u = static_cast<int32_t*>(d_alloc(size_t(max_pools) * sizeof(int32_t)));
         CUDA_OK(cudaMemset(d_pool_to_u, 0xFF, size_t(max_pools) * sizeof(int32_t)));  // all -1!
@@ -1724,32 +1807,30 @@ struct Qwen4CudaEngine::Impl {
             d_mtp_hnorm = upload_f32(mb.nextn_hnorm);
             d_mtp_hc_head = upload_hc(mb.nextn_hc_head, repack_tmp.ptr, repack_tmp.cap);
 
-            d_mtp_k_q8 = static_cast<uint8_t*>(d_alloc(size_t(kMtpKvCap) * kv_row_bytes));
-            d_mtp_v_q8 = static_cast<uint8_t*>(d_alloc(size_t(kMtpKvCap) * kv_row_bytes));
+            d_mtp_k_q8 = static_cast<uint8_t*>(d_alloc(size_t(kMtpKvCap) * mtp_kv_row_bytes));
+            d_mtp_v_q8 = static_cast<uint8_t*>(d_alloc(size_t(kMtpKvCap) * mtp_kv_row_bytes));
             d_last_h_trunk = df(size_t(kMaxLogitsBatch) * hc_dim);
             d_mtp_eh_in = df(size_t(hc) * 2 * hidden);
             d_mtp_h_cur = df(hc_dim);
             d_mtp_res_hc = df(hc_dim);
 
-            // Single 63 MiB d_gdn_S_snap0 + 2 MiB (qkv, ba) replay buffers (saves 61 MiB VRAM!)
+            // Single 63 MiB d_gdn_S_snap0 + compact (qkv, ba) replay buffers for depth 1..7
             d_gdn_S_snap0.resize(n_lin);
             d_gdn_qkv_save.resize(n_lin);
             d_gdn_ba_save.resize(n_lin);
+            d_gdn_conv_snaps.resize(n_lin);
             for (uint32_t i = 0; i < n_lin; i++) {
                 d_gdn_S_snap0[i] = df(gdn_S_floats);
-                d_gdn_qkv_save[i] = df(size_t(2) * conv_dim);
-                d_gdn_ba_save[i] = df(size_t(2) * 2 * H_v);
+                d_gdn_qkv_save[i] = df(size_t(kMaxLogitsBatch - 2u) * conv_dim);
+                d_gdn_ba_save[i] = df(size_t(kMaxLogitsBatch - 2u) * 2 * H_v);
+                d_gdn_conv_snaps[i] = df(size_t(kMaxSpecDepth) * gdn_conv_floats);
             }
-            for (int si = 0; si < 3; si++) {
-                d_gdn_conv_snap[si].resize(n_lin);
-                for (uint32_t i = 0; i < n_lin; i++) {
-                    d_gdn_conv_snap[si][i] = df(gdn_conv_floats);
-                }
+            for (uint32_t si = 0; si < kMaxSpecDepth; si++) {
                 if (cfg.ple.present) d_ple_conv_snap[si] = df(ple_conv_floats);
-                d_idx_tail_snap[si].resize(n_sparse);
-                for (uint32_t i = 0; i < n_sparse; i++) {
-                    d_idx_tail_snap[si][i] = df(size_t(pool_sz) * idx_dim);
-                }
+            }
+            d_idx_tail_snaps.resize(n_sparse);
+            for (uint32_t i = 0; i < n_sparse; i++) {
+                d_idx_tail_snaps[i] = df(size_t(kMaxSpecDepth) * size_t(pool_sz) * idx_dim);
             }
         }
 
@@ -1768,6 +1849,20 @@ struct Qwen4CudaEngine::Impl {
         size_t all_trunk_exp_bytes = 0;
         for (uint32_t il = 0; il < cfg.n_layers; il++) {
             all_trunk_exp_bytes += size_t(cfg.moe.n_experts) * d_blocks[il].exp_total_bytes;
+        }
+
+        // Reserve compact CPU + PCIe miss split pool ONLY on hybrid GPUs (zero cost on >= 20 GB full-VRAM GPUs).
+        if (all_trunk_exp_bytes > budget_b && std::getenv("F8_NO_PCIE_SPLIT") == nullptr && max_exp_bytes > 0u) {
+            const size_t miss_pool_bytes = size_t(kPcieMissSlots) * max_exp_bytes;
+            if (budget_b > miss_pool_bytes + (512ull << 20)) {
+                d_pcie_miss_pool = static_cast<uint8_t*>(d_alloc(miss_pool_bytes));
+                h_pcie_miss_stage = static_cast<uint8_t*>(h_alloc_pinned(miss_pool_bytes));
+                CUDA_OK(cudaEventCreateWithFlags(&ev_pcie_miss, cudaEventDisableTiming));
+                CUDA_OK(cudaEventCreateWithFlags(&ev_pcie_miss_done, cudaEventDisableTiming));
+                max_pcie_exp_bytes = max_exp_bytes;
+                use_pcie_split = true;
+                budget_b -= miss_pool_bytes;
+            }
         }
 
         // Reserve hot VRAM slots for blk.40 MTP (runs 2x serially per cycle -> highest ROI/MiB!).
@@ -2059,7 +2154,11 @@ struct Qwen4CudaEngine::Impl {
             const size_t est_pages = (free_b - vram_kv_reserve_b) / kv_layer_pair_page_b;
             const uint32_t est_ctx_k = static_cast<uint32_t>(
                 std::min<size_t>(ecfg.max_ctx, est_pages * size_t(kKvPageTokens)) / 1024u);
-            printf("[flash8] VRAM-resident KV pages enabled (up to ~%uK ctx in VRAM)\n", est_ctx_k);
+            printf("[flash8] VRAM-resident KV pages enabled (kv=%s, %zu B/row, up to ~%uK ctx in VRAM)\n",
+                   is_q4_kv ? "Q4_0" : "Q8_0", kv_row_bytes, est_ctx_k);
+            fflush(stdout);
+        } else if (is_q4_kv) {
+            printf("[flash8] QSA KV cache: Q4_0 (%zu B/row)\n", kv_row_bytes);
             fflush(stdout);
         }
         profile_enabled = (std::getenv("F8_PROFILE") != nullptr);
@@ -2083,6 +2182,8 @@ struct Qwen4CudaEngine::Impl {
         kv_direct_mirrored = false;
         mtp_kv_count = 0;
         emb_copy_pending = false;
+        pcie_miss_pending = false;
+        pcie_miss_done_pending = false;
         ple_copy_pending = false;
         token_history.clear();
         reset_shortlist_extras();
@@ -2307,7 +2408,7 @@ struct Qwen4CudaEngine::Impl {
                             cu::launch_qsa_idx_tail_update_batch(
                                 d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                                 d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                                nullptr, nullptr, nullptr, 0u, 1u, idx_dim, pool_sz,
+                                nullptr, 0u, 0u, 1u, idx_dim, pool_sz,
                                 cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                             gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, 1u);
                             gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, 1u);
@@ -2316,10 +2417,10 @@ struct Qwen4CudaEngine::Impl {
                                 d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                                 H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                                 0, 1u, cfg.rms_eps, stream, d_step_pos);
-                            cu::launch_quantize_q8_0_kv_direct_dp(
+                            launch_quantize_kv_direct_dp(
                                 d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
-                                d_step_pos, kv_dim, uint32_t(kv_row_bytes), 1u, stream);
-                            cu::launch_qsa_attn_q8_causal_batch(
+                                d_step_pos, kv_dim, 1u, stream);
+                            launch_qsa_attn_kv_causal_batch(
                                 d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
                                 d_sp_att, 0u, 1u, H_q, H_kv, D_sp, stream, d_step_pos);
                             gemv_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp);
@@ -2341,7 +2442,7 @@ struct Qwen4CudaEngine::Impl {
                             cu::launch_qsa_idx_tail_update_batch(
                                 d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                                 d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                                nullptr, nullptr, nullptr, 0u, 1u, idx_dim, pool_sz,
+                                nullptr, 0u, 0u, 1u, idx_dim, pool_sz,
                                 cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                             cu::launch_qsa_indexer_score_and_topk_union_gpu(
                                 d_idx_q, db.idx_q_norm, d_idx_pool_q8[cur_sp], d_idx_scores,
@@ -2369,16 +2470,16 @@ struct Qwen4CudaEngine::Impl {
                                 d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                                 H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                                 0, 1u, cfg.rms_eps, stream, d_step_pos);
-                            cu::launch_quantize_q8_0_to_paged(
+                            launch_quantize_kv_to_paged(
                                 d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                                0u, kv_dim, uint32_t(kv_row_bytes), 1u, stream, d_step_pos);
+                                0u, kv_dim, 1u, stream, d_step_pos);
 
                             CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
                             cu::launch_qsa_gather_mapped_tail(
                                 d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
                                 d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
                                 0u, pool_sz, uint32_t(kv_row_bytes), stream, d_step_pos);
-                            cu::launch_qsa_attn_q8_indexed(
+                            launch_qsa_attn_kv_indexed(
                                 d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
                                 d_qsa_map, max_sel_cap, d_qsa_nsel,
                                 d_sp_att, 1u, H_q, H_kv, D_sp, stream);
@@ -2400,13 +2501,12 @@ struct Qwen4CudaEngine::Impl {
                                 d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                                 H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                                 int32_t(pos), cfg.rms_eps, stream);
-                            uint8_t* dk_dst = d_k_direct_q8[cur_sp] + size_t(pos) * kv_row_bytes;
-                            uint8_t* dv_dst = d_v_direct_q8[cur_sp] + size_t(pos) * kv_row_bytes;
-                            cu::launch_quantize_q8_0(d_sp_k, dk_dst, kv_dim, stream);
-                            cu::launch_quantize_q8_0(d_sp_v, dv_dst, kv_dim, stream);
-                            cu::launch_qsa_attn_q8(d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp],
-                                                   d_v_direct_q8[cur_sp], d_sp_att, n_tok,
-                                                   H_q, H_kv, D_sp, stream);
+                            launch_quantize_kv_direct_dp(
+                                d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_step_pos, kv_dim, 1u, stream);
+                            launch_qsa_attn_kv(d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp],
+                                               d_v_direct_q8[cur_sp], d_sp_att, n_tok,
+                                               H_q, H_kv, D_sp, stream);
                         } else {
                             if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
                             ensure_kv_pages_mapped(cur_sp, pos);
@@ -2417,9 +2517,9 @@ struct Qwen4CudaEngine::Impl {
                                 d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                                 H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                                 int32_t(pos), cfg.rms_eps, stream);
-                            cu::launch_quantize_q8_0_to_paged(
+                            launch_quantize_kv_to_paged(
                                 d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                                pos, kv_dim, uint32_t(kv_row_bytes), 1, stream);
+                                pos, kv_dim, 1u, stream);
                             CUDA_OK(cudaStreamSynchronize(stream));
                             const uint32_t n_sel = std::min(n_tok, max_sel_cap);
                             for (uint32_t j = 0; j < n_sel; j++) {
@@ -2430,8 +2530,8 @@ struct Qwen4CudaEngine::Impl {
                                                     cudaMemcpyHostToDevice, stream));
                             CUDA_OK(cudaMemcpyAsync(d_v_sel_q8, h_v_sel_q8, size_t(n_sel) * kv_row_bytes,
                                                     cudaMemcpyHostToDevice, stream));
-                            cu::launch_qsa_attn_q8(d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
-                                                   d_sp_att, n_sel, H_q, H_kv, D_sp, stream);
+                            launch_qsa_attn_kv(d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
+                                               d_sp_att, n_sel, H_q, H_kv, D_sp, stream);
                         }
                         launch_or_capture(g1_qsa_ffn_allvram[il], [&] {
                             gemv_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp);
@@ -2546,7 +2646,7 @@ struct Qwen4CudaEngine::Impl {
                         cu::launch_qsa_idx_tail_update_batch(
                             d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                             d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                            nullptr, nullptr, nullptr, 0u, 1u, idx_dim, pool_sz,
+                            nullptr, 0u, 0u, 1u, idx_dim, pool_sz,
                             cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                         gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, 1u);
                         gemm_dt_preq(db.attn_k, d_cur_q8_1, d_cur, d_sp_k, kv_dim, hidden, 1u);
@@ -2555,10 +2655,10 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             0, 1u, cfg.rms_eps, stream, d_step_pos);
-                        cu::launch_quantize_q8_0_kv_direct_dp(
+                        launch_quantize_kv_direct_dp(
                             d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
-                            d_step_pos, kv_dim, uint32_t(kv_row_bytes), 1u, stream);
-                        cu::launch_qsa_attn_q8_causal_batch(
+                            d_step_pos, kv_dim, 1u, stream);
+                        launch_qsa_attn_kv_causal_batch(
                             d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
                             d_sp_att, 0u, 1u, H_q, H_kv, D_sp, stream, d_step_pos);
                         gemv_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp);
@@ -2604,7 +2704,7 @@ struct Qwen4CudaEngine::Impl {
                         cu::launch_qsa_idx_tail_update_batch(
                             d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                             d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                            nullptr, nullptr, nullptr, 0u, 1u, idx_dim, pool_sz,
+                            nullptr, 0u, 0u, 1u, idx_dim, pool_sz,
                             cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                         cu::launch_qsa_indexer_score_and_topk_union_gpu(
                             d_idx_q, db.idx_q_norm, d_idx_pool_q8[cur_sp], d_idx_scores,
@@ -2632,16 +2732,16 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             0, 1u, cfg.rms_eps, stream, d_step_pos);
-                        cu::launch_quantize_q8_0_to_paged(
+                        launch_quantize_kv_to_paged(
                             d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                            0u, kv_dim, uint32_t(kv_row_bytes), 1u, stream, d_step_pos);
+                            0u, kv_dim, 1u, stream, d_step_pos);
 
                         CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
                         cu::launch_qsa_gather_mapped_tail(
                             d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
                             d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
                             0u, pool_sz, uint32_t(kv_row_bytes), stream, d_step_pos);
-                        cu::launch_qsa_attn_q8_indexed(
+                        launch_qsa_attn_kv_indexed(
                             d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
                             d_qsa_map, max_sel_cap, d_qsa_nsel,
                             d_sp_att, 1u, H_q, H_kv, D_sp, stream);
@@ -2686,13 +2786,12 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(pos), cfg.rms_eps, stream);
-                        uint8_t* dk_dst = d_k_direct_q8[cur_sp] + size_t(pos) * kv_row_bytes;
-                        uint8_t* dv_dst = d_v_direct_q8[cur_sp] + size_t(pos) * kv_row_bytes;
-                        cu::launch_quantize_q8_0(d_sp_k, dk_dst, kv_dim, stream);
-                        cu::launch_quantize_q8_0(d_sp_v, dv_dst, kv_dim, stream);
-                        cu::launch_qsa_attn_q8(d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp],
-                                               d_v_direct_q8[cur_sp], d_sp_att, n_tok,
-                                               H_q, H_kv, D_sp, stream);
+                        launch_quantize_kv_direct_dp(
+                            d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                            d_step_pos, kv_dim, 1u, stream);
+                        launch_qsa_attn_kv(d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp],
+                                           d_v_direct_q8[cur_sp], d_sp_att, n_tok,
+                                           H_q, H_kv, D_sp, stream);
                     } else {
                         if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
                         ensure_kv_pages_mapped(cur_sp, pos);
@@ -2703,9 +2802,9 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(pos), cfg.rms_eps, stream);
-                        cu::launch_quantize_q8_0_to_paged(
+                        launch_quantize_kv_to_paged(
                             d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                            pos, kv_dim, uint32_t(kv_row_bytes), 1, stream);
+                            pos, kv_dim, 1u, stream);
                         CUDA_OK(cudaStreamSynchronize(stream));
                         const uint32_t n_sel = std::min(n_tok, max_sel_cap);
                         for (uint32_t j = 0; j < n_sel; j++) {
@@ -2716,8 +2815,8 @@ struct Qwen4CudaEngine::Impl {
                                                 cudaMemcpyHostToDevice, stream));
                         CUDA_OK(cudaMemcpyAsync(d_v_sel_q8, h_v_sel_q8, size_t(n_sel) * kv_row_bytes,
                                                 cudaMemcpyHostToDevice, stream));
-                        cu::launch_qsa_attn_q8(d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
-                                               d_sp_att, n_sel, H_q, H_kv, D_sp, stream);
+                        launch_qsa_attn_kv(d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
+                                           d_sp_att, n_sel, H_q, H_kv, D_sp, stream);
                     }
                     sp_i++;
                     launch_or_capture(g1_qsa_ffn_pre[il], [&] {
@@ -2942,7 +3041,7 @@ struct Qwen4CudaEngine::Impl {
     }
 
     // Batched forward pass for B tokens (1 <= B <= max_batch).
-    // Used by BOTH chunked prefill (B=512 or 1024) and MTP speculative verify (B<=4)!
+    // Used by BOTH chunked prefill (B=512 or 1024) and MTP speculative verify (B<=8)!
     // If compute_all_logits is true (requires B <= kMaxLogitsBatch), computes logits &
     // argmax for all B tokens into argmax_out[0..B-1] (and optional last_logits_out for all B).
     // Otherwise if compute_last_logits is true, computes logits only for token B-1.
@@ -2958,8 +3057,8 @@ struct Qwen4CudaEngine::Impl {
         const ModelConfig& cfg = m.cfg;
         F8_CHECK(B <= max_batch, "step_batch: B > max_batch");
         F8_CHECK(pos + B <= ecfg.max_ctx, "Qwen4CudaEngine: sequence exceeded max_ctx");
-        if (compute_all_logits) F8_CHECK(B <= kMaxLogitsBatch, "compute_all_logits requires B <= 4");
-        if (save_spec_snaps) F8_CHECK(mtp_ready && B <= kMaxLogitsBatch, "save_spec_snaps requires mtp_ready and B <= 4");
+        if (compute_all_logits) F8_CHECK(B <= kMaxLogitsBatch, "compute_all_logits requires B <= 8");
+        if (save_spec_snaps) F8_CHECK(mtp_ready && B <= kMaxLogitsBatch, "save_spec_snaps requires mtp_ready and B <= 8");
 
         const uint32_t start_pos = pos;
         const uint32_t hidden = cfg.hidden;
@@ -3009,15 +3108,15 @@ struct Qwen4CudaEngine::Impl {
         }
         bool prev_had_cpu = false;
         bool saved_last_h = false;
-        const bool use_gspec = (save_spec_snaps && B >= 2 && B <= 4);
-        const uint32_t gbi = use_gspec ? (B - 2) : 0;
+        const bool use_gspec = (save_spec_snaps && B >= 2u && B <= kMaxLogitsBatch);
+        const uint32_t gbi = use_gspec ? (B - 2u) : 0u;
 
         // 2. Trunk blocks 0..39
         for (uint32_t il = 0; il < cfg.n_layers; il++) {
             const auto& b = m.blocks[il];
             const auto& db = d_blocks[il];
 
-            // Full-VRAM zero-sync path (B=2..4 MTP verify): 0 D2H copies, 0 router_ev syncs!
+            // Full-VRAM zero-sync path (B=2..8 MTP verify): 0 D2H copies, 0 router_ev syncs!
             if (all_vram_trunk && use_gspec) {
                 const bool save_lh = (il + 1u == cfg.n_layers) && mtp_ready && compute_all_logits;
                 if (db.is_linear) {
@@ -3040,7 +3139,7 @@ struct Qwen4CudaEngine::Impl {
                                                    d_ple_conv, d_res_hc + size_t(t) * hc_dim,
                                                    hc_cnt, hidden, cfg.ple.conv_kernel, cfg.ple.ngram_size,
                                                    cfg.rms_eps, stream);
-                                if (t + 1 < B && t < 3) {
+                                if (t + 1 < B && t < kMaxSpecDepth) {
                                     CUDA_OK(cudaMemcpyAsync(d_ple_conv_snap[t], d_ple_conv,
                                                             ple_conv_floats * sizeof(float),
                                                             cudaMemcpyDeviceToDevice, stream));
@@ -3057,9 +3156,7 @@ struct Qwen4CudaEngine::Impl {
                             d_gdn_proj, db.ssm_conv1d, d_gdn_conv[cur_lin],
                             d_gdn_qkv, conv_dim, conv_dim + value_dim,
                             cfg.linear.conv_kernel, B, stream,
-                            d_gdn_conv_snap[0][cur_lin],
-                            (B >= 3) ? d_gdn_conv_snap[1][cur_lin] : nullptr,
-                            (B >= 4) ? d_gdn_conv_snap[2][cur_lin] : nullptr);
+                            d_gdn_conv_snaps[cur_lin], gdn_conv_floats);
                         gemm_dt_preq(db.ssm_beta_alpha, d_cur_q8_1, d_cur, d_gdn_ba, 2 * H_v, hidden, B);
                         if (B >= 3) {
                             CUDA_OK(cudaMemcpyAsync(d_gdn_qkv_save[cur_lin], d_gdn_qkv + conv_dim,
@@ -3096,9 +3193,7 @@ struct Qwen4CudaEngine::Impl {
                             cu::launch_qsa_idx_tail_update_batch(
                                 d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                                 d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                                d_idx_tail_snap[0][cur_sp],
-                                (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
-                                (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                                d_idx_tail_snaps[cur_sp], size_t(pool_sz) * idx_dim,
                                 0u, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
                                 cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                             gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, B);
@@ -3108,10 +3203,10 @@ struct Qwen4CudaEngine::Impl {
                                 d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                                 H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                                 0, B, cfg.rms_eps, stream, d_step_pos);
-                            cu::launch_quantize_q8_0_kv_direct_dp(
+                            launch_quantize_kv_direct_dp(
                                 d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
-                                d_step_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
-                            cu::launch_qsa_attn_q8_causal_batch(
+                                d_step_pos, kv_dim, B, stream);
+                            launch_qsa_attn_kv_causal_batch(
                                 d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
                                 d_sp_att, 0u, B, H_q, H_kv, D_sp, stream, d_step_pos);
                             gemm_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp, B);
@@ -3133,9 +3228,7 @@ struct Qwen4CudaEngine::Impl {
                             cu::launch_qsa_idx_tail_update_batch(
                                 d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                                 d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                                d_idx_tail_snap[0][cur_sp],
-                                (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
-                                (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                                d_idx_tail_snaps[cur_sp], size_t(pool_sz) * idx_dim,
                                 0u, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
                                 cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                             cu::launch_qsa_indexer_score_and_topk_union_gpu(
@@ -3164,16 +3257,16 @@ struct Qwen4CudaEngine::Impl {
                                 d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                                 H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                                 0, B, cfg.rms_eps, stream, d_step_pos);
-                            cu::launch_quantize_q8_0_to_paged(
+                            launch_quantize_kv_to_paged(
                                 d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                                0u, kv_dim, uint32_t(kv_row_bytes), B, stream, d_step_pos);
+                                0u, kv_dim, B, stream, d_step_pos);
 
                             CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
                             cu::launch_qsa_gather_mapped_tail(
                                 d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
                                 d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
                                 0u, pool_sz, uint32_t(kv_row_bytes), stream, d_step_pos);
-                            cu::launch_qsa_attn_q8_indexed(
+                            launch_qsa_attn_kv_indexed(
                                 d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
                                 d_qsa_map, max_sel_cap, d_qsa_nsel,
                                 d_sp_att, B, H_q, H_kv, D_sp, stream);
@@ -3198,9 +3291,7 @@ struct Qwen4CudaEngine::Impl {
                         cu::launch_qsa_idx_tail_update_batch(
                             d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                             d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                            d_idx_tail_snap[0][cur_sp],
-                            (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
-                            (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                            d_idx_tail_snaps[cur_sp], size_t(pool_sz) * idx_dim,
                             start_pos, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
                             cfg.sparse.rope_theta, cfg.rms_eps, stream);
                     }
@@ -3217,13 +3308,22 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
-                        cu::launch_quantize_q8_0(
-                            d_sp_k, d_k_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
-                            B * kv_dim, stream);
-                        cu::launch_quantize_q8_0(
-                            d_sp_v, d_v_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
-                            B * kv_dim, stream);
-                        cu::launch_qsa_attn_q8_causal_batch(
+                        if (is_q4_kv) {
+                            *h_step_pos = start_pos;
+                            CUDA_OK(cudaMemcpyAsync(d_step_pos, h_step_pos, sizeof(uint32_t),
+                                                    cudaMemcpyHostToDevice, stream));
+                            launch_quantize_kv_direct_dp(
+                                d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
+                                d_step_pos, kv_dim, B, stream);
+                        } else {
+                            cu::launch_quantize_q8_0(
+                                d_sp_k, d_k_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
+                            cu::launch_quantize_q8_0(
+                                d_sp_v, d_v_direct_q8[cur_sp] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
+                        }
+                        launch_qsa_attn_kv_causal_batch(
                             d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
                             d_sp_att, start_pos, B, H_q, H_kv, D_sp, stream);
                     } else if (db.idx_q_proj.ptr) {
@@ -3259,15 +3359,15 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
-                        cu::launch_quantize_q8_0_to_paged(
+                        launch_quantize_kv_to_paged(
                             d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                            start_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
+                            start_pos, kv_dim, B, stream);
                         CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
                         cu::launch_qsa_gather_mapped_tail(
                             d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
                             d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
                             hist_pool_lim, pool_sz, uint32_t(kv_row_bytes), stream);
-                        cu::launch_qsa_attn_q8_indexed(
+                        launch_qsa_attn_kv_indexed(
                             d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
                             d_qsa_map, max_sel_cap, d_qsa_nsel,
                             d_sp_att, B, H_q, H_kv, D_sp, stream);
@@ -3283,9 +3383,9 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
-                        cu::launch_quantize_q8_0_to_paged(
+                        launch_quantize_kv_to_paged(
                             d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                            start_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
+                            start_pos, kv_dim, B, stream);
                         CUDA_OK(cudaStreamSynchronize(stream));
                         for (uint32_t t = 0; t < B; t++) {
                             const uint32_t n_sel = std::min(start_pos + t + 1, max_sel_cap);
@@ -3297,11 +3397,11 @@ struct Qwen4CudaEngine::Impl {
                                                     cudaMemcpyHostToDevice, stream));
                             CUDA_OK(cudaMemcpyAsync(d_v_sel_q8, h_v_sel_q8, size_t(n_sel) * kv_row_bytes,
                                                     cudaMemcpyHostToDevice, stream));
-                            cu::launch_qsa_attn_q8(d_sp_q + size_t(t) * H_q * D_sp,
-                                                   d_sp_gate + size_t(t) * H_q * D_sp,
-                                                   d_k_sel_q8, d_v_sel_q8,
-                                                   d_sp_att + size_t(t) * H_q * D_sp,
-                                                   n_sel, H_q, H_kv, D_sp, stream);
+                            launch_qsa_attn_kv(d_sp_q + size_t(t) * H_q * D_sp,
+                                               d_sp_gate + size_t(t) * H_q * D_sp,
+                                               d_k_sel_q8, d_v_sel_q8,
+                                               d_sp_att + size_t(t) * H_q * D_sp,
+                                               n_sel, H_q, H_kv, D_sp, stream);
                         }
                     }
                     launch_or_capture(g_spec_qsa_ffn_allvram[gbi][il], [&] {
@@ -3353,7 +3453,7 @@ struct Qwen4CudaEngine::Impl {
                                            d_ple_conv, d_res_hc + size_t(t) * hc_dim,
                                            hc_cnt, hidden, cfg.ple.conv_kernel, cfg.ple.ngram_size,
                                            cfg.rms_eps, stream);
-                        if (save_spec_snaps && t + 1 < B && t < 3) {
+                        if (save_spec_snaps && t + 1 < B && t < kMaxSpecDepth) {
                             CUDA_OK(cudaMemcpyAsync(d_ple_conv_snap[t], d_ple_conv,
                                                     ple_conv_floats * sizeof(float),
                                                     cudaMemcpyDeviceToDevice, stream));
@@ -3393,7 +3493,7 @@ struct Qwen4CudaEngine::Impl {
                                                d_ple_conv, d_res_hc + size_t(t) * hc_dim,
                                                hc_cnt, hidden, cfg.ple.conv_kernel, cfg.ple.ngram_size,
                                                cfg.rms_eps, stream);
-                            if (t + 1 < B && t < 3) {
+                            if (t + 1 < B && t < kMaxSpecDepth) {
                                 CUDA_OK(cudaMemcpyAsync(d_ple_conv_snap[t], d_ple_conv,
                                                         ple_conv_floats * sizeof(float),
                                                         cudaMemcpyDeviceToDevice, stream));
@@ -3410,9 +3510,7 @@ struct Qwen4CudaEngine::Impl {
                         d_gdn_proj, db.ssm_conv1d, d_gdn_conv[cur_lin],
                         d_gdn_qkv, conv_dim, conv_dim + value_dim,
                         cfg.linear.conv_kernel, B, stream,
-                        d_gdn_conv_snap[0][cur_lin],
-                        (B >= 3) ? d_gdn_conv_snap[1][cur_lin] : nullptr,
-                        (B >= 4) ? d_gdn_conv_snap[2][cur_lin] : nullptr);
+                        d_gdn_conv_snaps[cur_lin], gdn_conv_floats);
                     gemm_dt_preq(db.ssm_beta_alpha, d_cur_q8_1, d_cur, d_gdn_ba, 2 * H_v, hidden, B);
                     if (B >= 3) {
                         CUDA_OK(cudaMemcpyAsync(d_gdn_qkv_save[cur_lin], d_gdn_qkv + conv_dim,
@@ -3477,9 +3575,7 @@ struct Qwen4CudaEngine::Impl {
                         cu::launch_qsa_idx_tail_update_batch(
                             d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                             d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                            d_idx_tail_snap[0][cur_sp],
-                            (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
-                            (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                            d_idx_tail_snaps[cur_sp], size_t(pool_sz) * idx_dim,
                             0u, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
                             cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                         gemm_dt_preq(db.attn_q, d_cur_q8_1, d_cur, d_sp_qg, H_q * 2 * D_sp, hidden, B);
@@ -3489,10 +3585,10 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             0, B, cfg.rms_eps, stream, d_step_pos);
-                        cu::launch_quantize_q8_0_kv_direct_dp(
+                        launch_quantize_kv_direct_dp(
                             d_sp_k, d_sp_v, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
-                            d_step_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
-                        cu::launch_qsa_attn_q8_causal_batch(
+                            d_step_pos, kv_dim, B, stream);
+                        launch_qsa_attn_kv_causal_batch(
                             d_sp_q, d_sp_gate, d_k_direct_q8[cur_sp], d_v_direct_q8[cur_sp],
                             d_sp_att, 0u, B, H_q, H_kv, D_sp, stream, d_step_pos);
                         gemm_dt(db.attn_output, d_sp_att, d_sub_out, hidden, H_q * D_sp, B);
@@ -3535,9 +3631,7 @@ struct Qwen4CudaEngine::Impl {
                         cu::launch_qsa_idx_tail_update_batch(
                             d_idx_k_raw, d_idx_raw_tail[cur_sp], db.idx_k_norm,
                             d_idx_pool_q8[cur_sp], idx_pool_row_bytes,
-                            d_idx_tail_snap[0][cur_sp],
-                            (B >= 3) ? d_idx_tail_snap[1][cur_sp] : nullptr,
-                            (B >= 4) ? d_idx_tail_snap[2][cur_sp] : nullptr,
+                            d_idx_tail_snaps[cur_sp], size_t(pool_sz) * idx_dim,
                             0u, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
                             cfg.sparse.rope_theta, cfg.rms_eps, stream, d_step_pos);
                         cu::launch_qsa_indexer_score_and_topk_union_gpu(
@@ -3566,16 +3660,16 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             0, B, cfg.rms_eps, stream, d_step_pos);
-                        cu::launch_quantize_q8_0_to_paged(
+                        launch_quantize_kv_to_paged(
                             d_sp_k, d_sp_v, d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
-                            0u, kv_dim, uint32_t(kv_row_bytes), B, stream, d_step_pos);
+                            0u, kv_dim, B, stream, d_step_pos);
 
                         CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
                         cu::launch_qsa_gather_mapped_tail(
                             d_ram_k_ptrs[cur_sp], d_ram_v_ptrs[cur_sp],
                             d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
                             0u, pool_sz, uint32_t(kv_row_bytes), stream, d_step_pos);
-                        cu::launch_qsa_attn_q8_indexed(
+                        launch_qsa_attn_kv_indexed(
                             d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
                             d_qsa_map, max_sel_cap, d_qsa_nsel,
                             d_sp_att, B, H_q, H_kv, D_sp, stream);
@@ -3617,9 +3711,8 @@ struct Qwen4CudaEngine::Impl {
                         d_gdn_proj, db.ssm_conv1d, d_gdn_conv[lin_i],
                         d_gdn_qkv, conv_dim, conv_dim + value_dim,
                         cfg.linear.conv_kernel, B, stream,
-                        save_spec_snaps ? d_gdn_conv_snap[0][lin_i] : nullptr,
-                        (save_spec_snaps && B >= 3) ? d_gdn_conv_snap[1][lin_i] : nullptr,
-                        (save_spec_snaps && B >= 4) ? d_gdn_conv_snap[2][lin_i] : nullptr);
+                        save_spec_snaps ? d_gdn_conv_snaps[lin_i] : nullptr,
+                        save_spec_snaps ? gdn_conv_floats : 0u);
                     if (preq_gdn) {
                         gemm_dt_preq(db.ssm_beta_alpha, d_cur_q8_1, d_cur, d_gdn_ba, 2 * H_v, hidden, B);
                     } else {
@@ -3680,9 +3773,8 @@ struct Qwen4CudaEngine::Impl {
                         cu::launch_qsa_idx_tail_update_batch(
                             d_idx_k_raw, d_idx_raw_tail[sp_i], db.idx_k_norm,
                             d_idx_pool_q8[sp_i], idx_pool_row_bytes,
-                            save_spec_snaps ? d_idx_tail_snap[0][sp_i] : nullptr,
-                            (save_spec_snaps && B >= 3) ? d_idx_tail_snap[1][sp_i] : nullptr,
-                            (save_spec_snaps && B >= 4) ? d_idx_tail_snap[2][sp_i] : nullptr,
+                            save_spec_snaps ? d_idx_tail_snaps[sp_i] : nullptr,
+                            save_spec_snaps ? (size_t(pool_sz) * idx_dim) : 0u,
                             start_pos, B, idx_dim, pool_sz, cfg.sparse.rotary_dim,
                             cfg.sparse.rope_theta, cfg.rms_eps, stream);
                     }
@@ -3714,17 +3806,26 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
-                        cu::launch_quantize_q8_0(
-                            d_sp_k, d_k_direct_q8[sp_i] + size_t(start_pos) * kv_row_bytes,
-                            B * kv_dim, stream);
-                        cu::launch_quantize_q8_0(
-                            d_sp_v, d_v_direct_q8[sp_i] + size_t(start_pos) * kv_row_bytes,
-                            B * kv_dim, stream);
-                        cu::launch_qsa_attn_q8_causal_batch(
+                        if (is_q4_kv) {
+                            *h_step_pos = start_pos;
+                            CUDA_OK(cudaMemcpyAsync(d_step_pos, h_step_pos, sizeof(uint32_t),
+                                                    cudaMemcpyHostToDevice, stream));
+                            launch_quantize_kv_direct_dp(
+                                d_sp_k, d_sp_v, d_k_direct_q8[sp_i], d_v_direct_q8[sp_i],
+                                d_step_pos, kv_dim, B, stream);
+                        } else {
+                            cu::launch_quantize_q8_0(
+                                d_sp_k, d_k_direct_q8[sp_i] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
+                            cu::launch_quantize_q8_0(
+                                d_sp_v, d_v_direct_q8[sp_i] + size_t(start_pos) * kv_row_bytes,
+                                B * kv_dim, stream);
+                        }
+                        launch_qsa_attn_kv_causal_batch(
                             d_sp_q, d_sp_gate, d_k_direct_q8[sp_i], d_v_direct_q8[sp_i],
                             d_sp_att, start_pos, B, H_q, H_kv, D_sp, stream);
                     } else if (db.idx_q_proj.ptr && B <= kMaxLogitsBatch) {
-                        // OVERLAPPED 100% GPU-Autonomous 256K QSA for MTP verify (B <= 4):
+                        // OVERLAPPED 100% GPU-Autonomous 256K QSA for MTP verify (B <= 8):
                         //   1) Fused Score+Histogram + Top-K/Union -> record qsa_ev
                         //   2) copy_stream runs VRAM pool-cache plan + gather_hist CONCURRENTLY with attn_q/k/v!
                         //   3) stream runs attn_q/k/v + qk_norm_rope + quantize_to_paged -> wait qsa_copy_ev -> tail + GQA-8!
@@ -3762,21 +3863,21 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
-                        cu::launch_quantize_q8_0_to_paged(
+                        launch_quantize_kv_to_paged(
                             d_sp_k, d_sp_v, d_ram_k_ptrs[sp_i], d_ram_v_ptrs[sp_i],
-                            start_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
+                            start_pos, kv_dim, B, stream);
 
                         CUDA_OK(cudaStreamWaitEvent(stream, qsa_copy_ev, 0));
                         cu::launch_qsa_gather_mapped_tail(
                             d_ram_k_ptrs[sp_i], d_ram_v_ptrs[sp_i],
                             d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
                             hist_pool_lim, pool_sz, uint32_t(kv_row_bytes), stream);
-                        cu::launch_qsa_attn_q8_indexed(
+                        launch_qsa_attn_kv_indexed(
                             d_sp_q, d_sp_gate, d_k_sel_q8, d_v_sel_q8,
                             d_qsa_map, max_sel_cap, d_qsa_nsel,
                             d_sp_att, B, H_q, H_kv, D_sp, stream);
                     } else {
-                        // 100% GPU-Autonomous 256K QSA for large-batch prefill (B <= 512) or no-indexer test
+                        // 100% GPU-Autonomous 256K QSA for large-batch prefill (B <= max_batch) or no-indexer test
                         if (!kv_direct_mirrored) mirror_direct_kv_to_ram();
                         ensure_kv_pages_mapped(sp_i, start_pos + B - 1);
                         emit_qsa_qkv();
@@ -3784,9 +3885,9 @@ struct Qwen4CudaEngine::Impl {
                             d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                             H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                             int32_t(start_pos), B, cfg.rms_eps, stream);
-                        cu::launch_quantize_q8_0_to_paged(
+                        launch_quantize_kv_to_paged(
                             d_sp_k, d_sp_v, d_ram_k_ptrs[sp_i], d_ram_v_ptrs[sp_i],
-                            start_pos, kv_dim, uint32_t(kv_row_bytes), B, stream);
+                            start_pos, kv_dim, B, stream);
                         if (db.idx_q_proj.ptr) {
                             gemm_dt(db.idx_q_proj, d_cur, d_idx_q, idx_h * idx_dim, hidden, B);
                             if (all_kv_pages_vram(sp_i, start_pos + B - 1) &&
@@ -3800,7 +3901,7 @@ struct Qwen4CudaEngine::Impl {
                                     idx_h, idx_dim, H_q, H_kv, D_sp,
                                     uint32_t(kv_row_bytes),
                                     cfg.sparse.rotary_dim, cfg.sparse.rope_theta, cfg.rms_eps,
-                                    stream);
+                                    stream, is_q4_kv);
                             } else {
                                 for (uint32_t t0 = 0; t0 < B; t0 += kMaxLogitsBatch) {
                                     const uint32_t cb = std::min<uint32_t>(kMaxLogitsBatch, B - t0);
@@ -3820,7 +3921,7 @@ struct Qwen4CudaEngine::Impl {
                                         d_ram_k_ptrs[sp_i], d_ram_v_ptrs[sp_i],
                                         d_union_pools, d_u_info, d_k_sel_q8, d_v_sel_q8,
                                         max_u, pool_sz, uint32_t(kv_row_bytes), stream);
-                                    cu::launch_qsa_attn_q8_indexed(
+                                    launch_qsa_attn_kv_indexed(
                                         d_sp_q + size_t(t0) * H_q * D_sp,
                                         d_sp_gate + size_t(t0) * H_q * D_sp,
                                         d_k_sel_q8, d_v_sel_q8,
@@ -3842,11 +3943,11 @@ struct Qwen4CudaEngine::Impl {
                                                         cudaMemcpyHostToDevice, stream));
                                 CUDA_OK(cudaMemcpyAsync(d_v_sel_q8, h_v_sel_q8, size_t(n_sel) * kv_row_bytes,
                                                         cudaMemcpyHostToDevice, stream));
-                                cu::launch_qsa_attn_q8(d_sp_q + size_t(t) * H_q * D_sp,
-                                                       d_sp_gate + size_t(t) * H_q * D_sp,
-                                                       d_k_sel_q8, d_v_sel_q8,
-                                                       d_sp_att + size_t(t) * H_q * D_sp,
-                                                       n_sel, H_q, H_kv, D_sp, stream);
+                                launch_qsa_attn_kv(d_sp_q + size_t(t) * H_q * D_sp,
+                                                   d_sp_gate + size_t(t) * H_q * D_sp,
+                                                   d_k_sel_q8, d_v_sel_q8,
+                                                   d_sp_att + size_t(t) * H_q * D_sp,
+                                                   n_sel, H_q, H_kv, D_sp, stream);
                             }
                         }
                     }
@@ -4080,7 +4181,7 @@ struct Qwen4CudaEngine::Impl {
                 if (!launched_wmma) {
                     const void* d_x_preq = (B <= kMaxLogitsBatch && hidden <= 8192u && (hidden & 31u) == 0u)
                         ? d_cur_q8_1 : nullptr;
-                    if (B <= 4 && n_gpu_tasks <= 32 && use_grouped_gpu_moe) {
+                    if (B <= kMaxLogitsBatch && n_gpu_tasks <= 64u && use_grouped_gpu_moe) {
                         // Slot-grouped zero-memcpy GPU MoE: reads each shared VRAM expert ONCE across all B tokens!
                         cu::GpuGroupedHitBatch gb;
                         for (uint32_t t = 0; t < B; t++) {
@@ -4097,8 +4198,8 @@ struct Qwen4CudaEngine::Impl {
                                     gb.n_slots++;
                                 }
                                 const uint32_t p = gb.slot_n_toks[si]++;
-                                gb.slot_tok[si * 4 + p] = uint8_t(t);
-                                gb.slot_w[si * 4 + p] = w;
+                                gb.slot_tok[si * 8u + p] = uint8_t(t);
+                                gb.slot_w[si * 8u + p] = w;
                             }
                         }
                         cu::launch_moe_gpu_hits_grouped(
@@ -4107,9 +4208,9 @@ struct Qwen4CudaEngine::Impl {
                             b.ffn_up_exps.type, db.exp_up_bytes,
                             b.ffn_down_exps.type,
                             d_cur, d_moe_act, d_sub_out,
-                            hidden, cfg.moe.expert_ff, stream, d_x_preq);
-                    } else if (B <= 4 && n_gpu_tasks <= 32) {
-                        // ZERO-MEMCPY fast path for MTP verify (B=2..4): pass by value!
+                            hidden, cfg.moe.expert_ff, stream, d_x_preq, true);
+                    } else if (B <= kMaxLogitsBatch && n_gpu_tasks <= 64u) {
+                        // ZERO-MEMCPY fast path for MTP verify (B=2..8): pass by value!
                         cu::GpuSmallHitBatch sb;
                         sb.n_tasks = n_gpu_tasks;
                         for (uint32_t i = 0; i < n_gpu_tasks; i++) {
@@ -4289,6 +4390,113 @@ struct Qwen4CudaEngine::Impl {
                         }
                     }
                 }
+                if (!ran_offload && B >= 2u && B <= kMaxLogitsBatch &&
+                    !all_vram_trunk && use_pcie_split && d_pcie_miss_pool != nullptr &&
+                    db.exp_total_bytes <= max_pcie_exp_bytes && cfg.moe.n_experts <= 256u) {
+                    // Hybrid CPU + PCIe miss split (Basalt rule): stream heaviest missed experts
+                    // to GPU concurrently while CPU computes lighter missed experts.
+                    uint32_t miss_cnt[256] = {};
+                    uint32_t miss_eids[64] = {};
+                    uint32_t n_unique_misses = 0u;
+                    for (const auto& tk : cpu_tasks) {
+                        if (miss_cnt[tk.expert_id] == 0u && n_unique_misses < 64u) {
+                            miss_eids[n_unique_misses++] = tk.expert_id;
+                        }
+                        miss_cnt[tk.expert_id]++;
+                    }
+                    if (n_unique_misses >= 4u) {
+                        std::sort(miss_eids, miss_eids + n_unique_misses,
+                                  [&](uint32_t a, uint32_t c) { return miss_cnt[a] > miss_cnt[c]; });
+                        const uint32_t max_pick = std::min<uint32_t>(kPcieMissSlots, n_unique_misses / 3u);
+                        uint32_t k_pcie = 0u;
+                        while (k_pcie < max_pick &&
+                               (n_unique_misses >= 6u || miss_cnt[miss_eids[k_pcie]] >= 2u)) {
+                            k_pcie++;
+                        }
+                        if (k_pcie > 0u) {
+                            if (pcie_miss_pending) {
+                                CUDA_OK(cudaEventSynchronize(ev_pcie_miss));
+                                pcie_miss_pending = false;
+                            }
+                            const auto* g_base = static_cast<const uint8_t*>(b.ffn_gate_exps.data);
+                            const auto* u_base = static_cast<const uint8_t*>(b.ffn_up_exps.data);
+                            const auto* d_base = static_cast<const uint8_t*>(b.ffn_down_exps.data);
+                            auto pack_slot = [&](uint32_t s) {
+                                const uint32_t eid = miss_eids[s];
+                                uint8_t* dst = h_pcie_miss_stage + size_t(s) * db.exp_total_bytes;
+                                std::memcpy(dst, g_base + size_t(eid) * db.exp_gate_bytes, db.exp_gate_bytes);
+                                std::memcpy(dst + db.exp_gate_bytes,
+                                            u_base + size_t(eid) * db.exp_up_bytes, db.exp_up_bytes);
+                                std::memcpy(dst + db.exp_gate_bytes + db.exp_up_bytes,
+                                            d_base + size_t(eid) * db.exp_down_bytes, db.exp_down_bytes);
+                            };
+                            if (k_pcie >= 2u) {
+                                pool.parallel_range(k_pcie, [&](uint32_t s0, uint32_t s1) {
+                                    for (uint32_t s = s0; s < s1; s++) pack_slot(s);
+                                });
+                            } else {
+                                pack_slot(0u);
+                            }
+
+                            int32_t eid_to_slot[256];
+                            std::fill(eid_to_slot, eid_to_slot + cfg.moe.n_experts, -1);
+                            cu::GpuGroupedHitBatch pcie_batch;
+                            pcie_batch.n_slots = k_pcie;
+                            for (uint32_t s = 0u; s < k_pcie; s++) {
+                                eid_to_slot[miss_eids[s]] = int32_t(s);
+                                pcie_batch.slot_off[s] = size_t(s) * db.exp_total_bytes;
+                                pcie_batch.slot_n_toks[s] = 0u;
+                            }
+                            cpu_light_tasks_buf.clear();
+                            for (const auto& tk : cpu_tasks) {
+                                const int32_t sl = eid_to_slot[tk.expert_id];
+                                if (sl >= 0 && pcie_batch.slot_n_toks[sl] < 8u && tk.tok_idx < 8u) {
+                                    const uint32_t p = pcie_batch.slot_n_toks[sl]++;
+                                    pcie_batch.slot_tok[uint32_t(sl) * 8u + p] = uint8_t(tk.tok_idx);
+                                    pcie_batch.slot_w[uint32_t(sl) * 8u + p] = tk.weight;
+                                } else {
+                                    cpu_light_tasks_buf.push_back(tk);
+                                }
+                            }
+
+                            if (pcie_miss_done_pending) {
+                                CUDA_OK(cudaStreamWaitEvent(copy_stream, ev_pcie_miss_done, 0));
+                                pcie_miss_done_pending = false;
+                            }
+                            const size_t copy_bytes = size_t(k_pcie) * db.exp_total_bytes;
+                            CUDA_OK(cudaMemcpyAsync(d_pcie_miss_pool, h_pcie_miss_stage, copy_bytes,
+                                                    cudaMemcpyHostToDevice, copy_stream));
+                            CUDA_OK(cudaEventRecord(ev_pcie_miss, copy_stream));
+                            pcie_miss_pending = true;
+                            (void)cudaStreamQuery(copy_stream);
+
+                            CUDA_OK(cudaStreamWaitEvent(stream, ev_pcie_miss, 0));
+                            const void* d_x_preq = (hidden <= 8192u && (hidden & 31u) == 0u)
+                                ? d_cur_q8_1 : nullptr;
+                            cu::launch_moe_gpu_hits_grouped(
+                                d_pcie_miss_pool, pcie_batch,
+                                b.ffn_gate_exps.type, db.exp_gate_bytes,
+                                b.ffn_up_exps.type, db.exp_up_bytes,
+                                b.ffn_down_exps.type,
+                                d_cur, d_moe_act, d_sub_out,
+                                hidden, cfg.moe.expert_ff, stream, d_x_preq, true);
+                            CUDA_OK(cudaEventRecord(ev_pcie_miss_done, stream));
+                            pcie_miss_done_pending = true;
+                            (void)cudaStreamQuery(stream);
+
+                            has_cpu_out = !cpu_light_tasks_buf.empty();
+                            if (has_cpu_out) {
+                                moe_cpu_experts_batch(
+                                    cpu_light_tasks_buf.data(), uint32_t(cpu_light_tasks_buf.size()), B,
+                                    b.ffn_gate_exps.data, b.ffn_gate_exps.type,
+                                    b.ffn_up_exps.data, b.ffn_up_exps.type,
+                                    b.ffn_down_exps.data, b.ffn_down_exps.type,
+                                    h_cur, h_cpu_y, hidden, cfg.moe.expert_ff, &pool);
+                            }
+                            ran_offload = true;
+                        }
+                    }
+                }
                 if (!ran_offload) {
                     moe_cpu_experts_batch(
                         cpu_tasks.data(), uint32_t(cpu_tasks.size()), B,
@@ -4330,7 +4538,7 @@ struct Qwen4CudaEngine::Impl {
                         });
                         for (uint32_t ci = 0; ci < nc && mc.next_free_slot < mc.n_slots; ci++) {
                             const uint32_t sl = mc.next_free_slot++;
-                            if (B <= 4) {
+                            if (B <= kMaxLogitsBatch) {
                                 if (sl < 256u) slot_hit_now[sl] = 1u;
                                 defer_promote_expert(il, cand[ci], sl, false);
                             } else {
@@ -4338,7 +4546,7 @@ struct Qwen4CudaEngine::Impl {
                             }
                             st.moe_promotions++;
                         }
-                    } else if (B <= 4) {
+                    } else if (B <= kMaxLogitsBatch) {
                         const uint32_t prom_lim = (post_prefill_warm_steps > 0)
                             ? std::max<uint32_t>(ecfg.max_promotions_per_tok, 16u)
                             : ecfg.max_promotions_per_tok;
@@ -4428,10 +4636,10 @@ struct Qwen4CudaEngine::Impl {
             return -1;
         }
 
-        if (B <= 4 && post_prefill_warm_steps > 0) post_prefill_warm_steps--;
+        if (B <= kMaxLogitsBatch && post_prefill_warm_steps > 0) post_prefill_warm_steps--;
 
         if (compute_all_logits) {
-            if (!logits_out && want_topk64 && B >= 2 && B <= 4) {
+            if (!logits_out && want_topk64 && B >= 2u && B <= kMaxLogitsBatch) {
                 const bool chained = prev_had_cpu;
                 cudaGraphExec_t& hslot = chained ? g_spec_head_topk_chained[B - 2] : g_spec_head_topk[B - 2];
                 launch_or_capture(hslot, [&] {
@@ -4458,7 +4666,7 @@ struct Qwen4CudaEngine::Impl {
                     for (uint32_t t = 0; t < B; t++) argmax_out[t] = h_topk64_ids[t * 64u];
                 }
                 return h_topk64_ids[(B - 1) * 64u];
-            } else if (!logits_out && B >= 2 && B <= 4) {
+            } else if (!logits_out && B >= 2u && B <= kMaxLogitsBatch) {
                 const bool chained = prev_had_cpu;
                 cudaGraphExec_t& hslot = chained ? g_spec_head_chained[B - 2] : g_spec_head[B - 2];
                 launch_or_capture(hslot, [&] {
@@ -4520,8 +4728,9 @@ struct Qwen4CudaEngine::Impl {
         const uint32_t H_v = cfg.linear.n_v_heads;
         const uint32_t K_lin = cfg.linear.head_dim;
         const size_t n_lin = d_gdn_S.size();
-        const size_t tail_bytes = size_t(cfg.sparse.indexer_compress) *
-                                  cfg.sparse.indexer_head_dim * sizeof(float);
+        const size_t tail_floats = size_t(cfg.sparse.indexer_compress) *
+                                   cfg.sparse.indexer_head_dim;
+        const size_t tail_bytes = tail_floats * sizeof(float);
         auto emit_rb = [&] {
             for (size_t i = 0; i < n_lin; i++) {
                 if (snap_idx == 0) {
@@ -4536,7 +4745,8 @@ struct Qwen4CudaEngine::Impl {
                         db.ssm_dt_bias, db.ssm_a,
                         conv_dim, H_k, H_v, K_lin, snap_idx, cfg.rms_eps, stream);
                 }
-                CUDA_OK(cudaMemcpyAsync(d_gdn_conv[i], d_gdn_conv_snap[snap_idx][i],
+                CUDA_OK(cudaMemcpyAsync(d_gdn_conv[i],
+                                        d_gdn_conv_snaps[i] + size_t(snap_idx) * gdn_conv_floats,
                                         gdn_conv_floats * sizeof(float),
                                         cudaMemcpyDeviceToDevice, stream));
             }
@@ -4546,11 +4756,12 @@ struct Qwen4CudaEngine::Impl {
                                         cudaMemcpyDeviceToDevice, stream));
             }
             for (uint32_t sp = 0; sp < n_sparse; sp++) {
-                CUDA_OK(cudaMemcpyAsync(d_idx_raw_tail[sp], d_idx_tail_snap[snap_idx][sp],
+                CUDA_OK(cudaMemcpyAsync(d_idx_raw_tail[sp],
+                                        d_idx_tail_snaps[sp] + size_t(snap_idx) * tail_floats,
                                         tail_bytes, cudaMemcpyDeviceToDevice, stream));
             }
         };
-        if (snap_idx < 3u) launch_or_capture(g_rollback[snap_idx], emit_rb);
+        if (snap_idx < kSpecGraphSlots) launch_or_capture(g_rollback[snap_idx], emit_rb);
         else emit_rb();
 
         if (d_ple_conv && d_ple_conv_snap[snap_idx]) {
@@ -4607,7 +4818,7 @@ struct Qwen4CudaEngine::Impl {
                     0, 1u, cfg.rms_eps, stream, d_mtp_meta + 1);
                 cu::launch_quantize_q8_0_kv_direct_dp(
                     d_sp_k, d_sp_v, d_mtp_k_q8, d_mtp_v_q8,
-                    d_mtp_meta + 2, kv_dim, uint32_t(kv_row_bytes), 1u, stream);
+                    d_mtp_meta + 2, kv_dim, uint32_t(mtp_kv_row_bytes), 1u, stream);
             });
             CUDA_OK(cudaEventRecord(emb_ev, stream));
             emb_copy_pending = true;
@@ -4652,7 +4863,7 @@ struct Qwen4CudaEngine::Impl {
                     0, 1u, cfg.rms_eps, stream, d_mtp_meta + 1);
                 cu::launch_quantize_q8_0_kv_direct_dp(
                     d_sp_k, d_sp_v, d_mtp_k_q8, d_mtp_v_q8,
-                    d_mtp_meta + 2, kv_dim, uint32_t(kv_row_bytes), 1u, stream);
+                    d_mtp_meta + 2, kv_dim, uint32_t(mtp_kv_row_bytes), 1u, stream);
                 cu::launch_qsa_attn_q8_dp(
                     d_sp_q, d_sp_gate, d_mtp_k_q8, d_mtp_v_q8,
                     d_sp_att, d_mtp_meta + 3, H_q, H_kv, D_sp, stream);
@@ -4732,7 +4943,7 @@ struct Qwen4CudaEngine::Impl {
                     0, 1u, cfg.rms_eps, stream, d_mtp_meta + 1);
                 cu::launch_quantize_q8_0_kv_direct_dp(
                     d_sp_k, d_sp_v, d_mtp_k_q8, d_mtp_v_q8,
-                    d_mtp_meta + 2, kv_dim, uint32_t(kv_row_bytes), 1u, stream);
+                    d_mtp_meta + 2, kv_dim, uint32_t(mtp_kv_row_bytes), 1u, stream);
                 cu::launch_qsa_attn_q8_dp(
                     d_sp_q, d_sp_gate, d_mtp_k_q8, d_mtp_v_q8,
                     d_sp_att, d_mtp_meta + 3, H_q, H_kv, D_sp, stream);
@@ -4795,8 +5006,8 @@ struct Qwen4CudaEngine::Impl {
                 d_sp_qg, d_sp_k, db.attn_q_norm, db.attn_k_norm, d_sp_q, d_sp_gate,
                 H_q, H_kv, D_sp, cfg.sparse.rotary_dim, cfg.sparse.rope_theta,
                 rope_pos, cfg.rms_eps, stream);
-            cu::launch_quantize_q8_0(d_sp_k, d_mtp_k_q8 + size_t(kv_slot) * kv_row_bytes, kv_dim, stream);
-            cu::launch_quantize_q8_0(d_sp_v, d_mtp_v_q8 + size_t(kv_slot) * kv_row_bytes, kv_dim, stream);
+            cu::launch_quantize_q8_0(d_sp_k, d_mtp_k_q8 + size_t(kv_slot) * mtp_kv_row_bytes, kv_dim, stream);
+            cu::launch_quantize_q8_0(d_sp_v, d_mtp_v_q8 + size_t(kv_slot) * mtp_kv_row_bytes, kv_dim, stream);
             if (!compute_logits && !d_h_out) return -1;
 
             cu::launch_qsa_attn_q8(d_sp_q, d_sp_gate, d_mtp_k_q8, d_mtp_v_q8,
@@ -4996,49 +5207,47 @@ struct Qwen4CudaEngine::Impl {
     }
 
     uint32_t draft_mtp_tokens(int32_t token_id, uint32_t start_pos, uint32_t max_emit,
-                              int32_t d[4]) {
+                              int32_t d[8]) {
         d[0] = token_id;
-        d[1] = d[2] = d[3] = 0;
+        for (uint32_t i = 1u; i < 8u; i++) d[i] = 0;
         const int32_t mtp_pos0 = int32_t(start_pos) - 1;
-        if (adaptive_mtp && ecfg.mtp_draft_steps >= 2u && max_emit >= 3u) {
-            const uint32_t kv_pos0 = mtp_kv_count;
-            d[1] = step_mtp_token(d[0], d_last_h_trunk, mtp_pos0,
-                                  kv_pos0 % kMtpKvCap, std::min<uint32_t>(kv_pos0 + 1, kMtpKvCap),
-                                  d_mtp_h_cur, true);
-            const float m0 = last_mtp_margin;
-            if (m0 < 0.75f) return 1u;
-
-            const bool can_try_d3 = (max_emit >= 4u) && (pos + 6u < ecfg.max_ctx);
-            const uint32_t kv_pos1 = mtp_kv_count + 1u;
-            d[2] = step_mtp_token(d[1], d_mtp_h_cur, mtp_pos0 + 1,
-                                  kv_pos1 % kMtpKvCap, std::min<uint32_t>(kv_pos1 + 1, kMtpKvCap),
-                                  can_try_d3 ? d_mtp_h_cur : nullptr, true);
-            const float m1 = last_mtp_margin;
-            if (can_try_d3 && m0 > 3.2f && m1 > 3.2f) {
-                const uint32_t kv_pos2 = mtp_kv_count + 2u;
-                d[3] = step_mtp_token(d[2], d_mtp_h_cur, mtp_pos0 + 2,
-                                      kv_pos2 % kMtpKvCap, std::min<uint32_t>(kv_pos2 + 1, kMtpKvCap),
-                                      nullptr, true);
-                return 3u;
+        const uint32_t max_d = std::min<uint32_t>(
+            std::min<uint32_t>(ecfg.mtp_draft_steps, kMaxSpecDepth), max_emit - 1u);
+        if (max_d == 0u) return 0u;
+        if (adaptive_mtp && max_d >= 2u) {
+            uint32_t drafted = 0u;
+            for (uint32_t s = 0u; s < max_d; s++) {
+                const uint32_t kv_pos = mtp_kv_count + s;
+                const bool can_more = (s + 1u < max_d) && (pos + (s + 2u) + 2u < ecfg.max_ctx);
+                d[s + 1u] = step_mtp_token(
+                    d[s], (s == 0u) ? d_last_h_trunk : d_mtp_h_cur,
+                    mtp_pos0 + int32_t(s),
+                    kv_pos % kMtpKvCap, std::min<uint32_t>(kv_pos + 1u, kMtpKvCap),
+                    can_more ? d_mtp_h_cur : nullptr, true);
+                drafted = s + 1u;
+                const float m = last_mtp_margin;
+                if (!can_more) break;
+                if (s == 0u && m < 0.75f) break;
+                if (s == 1u && m < 1.15f) break;
+                if (s == 2u && m < 1.65f) break;
+                if (s >= 3u && m < 2.10f) break;
             }
-            return 2u;
+            return drafted;
         }
-        const uint32_t depth = std::min<uint32_t>(std::min<uint32_t>(ecfg.mtp_draft_steps, 3u),
-                                                  max_emit - 1u);
-        for (uint32_t s = 0; s < depth; s++) {
+        for (uint32_t s = 0u; s < max_d; s++) {
             const uint32_t kv_pos = mtp_kv_count + s;
             const uint32_t kv_slot = kv_pos % kMtpKvCap;
-            const uint32_t kv_nsel = std::min<uint32_t>(kv_pos + 1, kMtpKvCap);
-            d[s + 1] = step_mtp_token(d[s], (s == 0) ? d_last_h_trunk : d_mtp_h_cur,
-                                      mtp_pos0 + int32_t(s), kv_slot, kv_nsel,
-                                      (s + 1 < depth) ? d_mtp_h_cur : nullptr, true);
+            const uint32_t kv_nsel = std::min<uint32_t>(kv_pos + 1u, kMtpKvCap);
+            d[s + 1u] = step_mtp_token(d[s], (s == 0u) ? d_last_h_trunk : d_mtp_h_cur,
+                                       mtp_pos0 + int32_t(s), kv_slot, kv_nsel,
+                                       (s + 1u < max_d) ? d_mtp_h_cur : nullptr, true);
         }
-        return depth;
+        return max_d;
     }
 
     std::vector<int32_t> step_speculative_greedy(int32_t token_id, uint32_t max_emit) {
         if (!mtp_ready || ecfg.mtp_draft_steps == 0 || max_emit <= 1 ||
-            pos == 0 || pos + 5 >= ecfg.max_ctx) {
+            pos == 0 || pos + 9u >= ecfg.max_ctx) {
             return {step_token(token_id, true, nullptr)};
         }
 
@@ -5047,12 +5256,12 @@ struct Qwen4CudaEngine::Impl {
 
         // 1. Try O(1) Suffix/N-gram draft (<0.01ms) before falling back to FR-Spec blk.40 MTP!
         Timer t_sp_d;
-        int32_t d[4] = {};
+        int32_t d[8] = {};
         uint32_t depth = 0u;
         bool used_suffix = false;
         bool from_3g = false;
-        if (use_suffix_draft && max_emit >= 3u && pos + 6u < ecfg.max_ctx) {
-            depth = try_suffix_draft(token_id, std::min<uint32_t>(3u, max_emit - 1u), d, from_3g);
+        if (use_suffix_draft && max_emit >= 3u && pos + 9u < ecfg.max_ctx) {
+            depth = try_suffix_draft(token_id, std::min<uint32_t>(kMaxSpecDepth, max_emit - 1u), d, from_3g);
             if (depth >= 2u) {
                 used_suffix = true;
                 // Keep blk.40 KV aligned before step_batch overwrites d_last_h_trunk[0]
@@ -5074,11 +5283,11 @@ struct Qwen4CudaEngine::Impl {
 
         // 2. Verify all B = depth+1 tokens in ONE batched trunk pass!
         Timer t_sp_v;
-        int32_t pred[4] = {};
+        int32_t pred[8] = {};
         step_batch(d, B, true, false, pred, nullptr, true);
         double v_ms = t_sp_v.ms();
 
-        // 3. Exact lossless greedy verification (works for depth = 1, 2, 3!)
+        // 3. Exact lossless greedy verification (works for depth = 1..7!)
         std::vector<int32_t> out;
         out.reserve(B);
         out.push_back(pred[0]);
@@ -5174,19 +5383,20 @@ struct Qwen4CudaEngine::Impl {
             logits_buf.resize(size_t(kMaxLogitsBatch) * vocab);
         }
         if (!mtp_ready || ecfg.mtp_draft_steps == 0 || max_emit <= 1 ||
-            pos == 0 || pos + 5 >= ecfg.max_ctx) {
+            pos == 0 || pos + 9u >= ecfg.max_ctx) {
             step_token(token_id, true, logits_buf.data());
             auto [ok, chosen] = verify_fn(0, -1, logits_buf.data());
             return {chosen};
         }
 
-        const uint32_t depth = std::min<uint32_t>(std::min<uint32_t>(ecfg.mtp_draft_steps, 3u),
+        const uint32_t depth = std::min<uint32_t>(std::min<uint32_t>(ecfg.mtp_draft_steps, kMaxSpecDepth),
                                                   max_emit - 1);
         const uint32_t B = depth + 1;
         const uint32_t start_pos = pos;
         const uint32_t hc_dim = m.cfg.hc_dim();
 
-        int32_t d[4] = {token_id, 0, 0, 0};
+        int32_t d[8] = {};
+        d[0] = token_id;
         const int32_t mtp_pos0 = int32_t(start_pos) - 1;
         for (uint32_t s = 0; s < depth; s++) {
             const uint32_t kv_pos = mtp_kv_count + s;
@@ -5252,7 +5462,7 @@ struct Qwen4CudaEngine::Impl {
         const std::function<std::pair<bool, int32_t>(uint32_t, int32_t, const int32_t*, const float*, uint32_t)>& verify_topk_fn) {
         const uint32_t vocab = m.cfg.vocab;
         if (!mtp_ready || ecfg.mtp_draft_steps == 0 || max_emit <= 1 ||
-            pos == 0 || pos + 5 >= ecfg.max_ctx) {
+            pos == 0 || pos + 9u >= ecfg.max_ctx) {
             step_token(token_id, true, nullptr);
             cu::launch_topk64_batch(d_logits, d_topk64_vals, d_topk64_ids, vocab, 1u, stream);
             CUDA_OK(cudaMemcpyAsync(h_topk64_vals, d_topk64_vals, 64u * sizeof(float),
@@ -5267,12 +5477,12 @@ struct Qwen4CudaEngine::Impl {
         const uint32_t start_pos = pos;
         const uint32_t hc_dim = m.cfg.hc_dim();
 
-        int32_t d[4] = {};
+        int32_t d[8] = {};
         uint32_t depth = 0u;
         bool used_suffix = false;
         bool from_3g = false;
-        if (use_suffix_draft && max_emit >= 3u && pos + 6u < ecfg.max_ctx) {
-            depth = try_suffix_draft(token_id, std::min<uint32_t>(3u, max_emit - 1u), d, from_3g);
+        if (use_suffix_draft && max_emit >= 3u && pos + 9u < ecfg.max_ctx) {
+            depth = try_suffix_draft(token_id, std::min<uint32_t>(kMaxSpecDepth, max_emit - 1u), d, from_3g);
             if (depth >= 2u) {
                 used_suffix = true;
                 const uint32_t kv_slot0 = mtp_kv_count % kMtpKvCap;

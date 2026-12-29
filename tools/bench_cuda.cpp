@@ -4,6 +4,8 @@
 #include "core/common.hpp"
 #include "model/cuda_engine.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -13,6 +15,16 @@ using namespace f8;
 
 int main(int argc, char** argv) {
     std::string ple_path;
+    KvQuantType kv_type = KvQuantType::Q8_0;
+    bool kv_type_set = false;
+    auto parse_kv_type = [](const std::string& raw, KvQuantType& out) -> bool {
+        std::string s = raw;
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        if (s == "q8_0" || s == "q8") { out = KvQuantType::Q8_0; return true; }
+        if (s == "q4_0" || s == "q4") { out = KvQuantType::Q4_0; return true; }
+        return false;
+    };
     if (const char* env_ple = std::getenv("F8_PLE_PATH"); env_ple && env_ple[0] != '\0') {
         ple_path = env_ple;
     }
@@ -21,19 +33,35 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--ple" && i + 1 < argc) {
             ple_path = argv[++i];
+        } else if (a == "--kv-type" && i + 1 < argc) {
+            std::string kt = argv[++i];
+            if (!parse_kv_type(kt, kv_type)) {
+                fprintf(stderr, "invalid --kv-type '%s' (expected q8_0 or q4_0)\n", kt.c_str());
+                return 1;
+            }
+            kv_type_set = true;
         } else {
             pos_args.push_back(a);
         }
     }
+    if (!kv_type_set) {
+        if (const char* env_kv = std::getenv("F8_KV_TYPE"); env_kv && env_kv[0] != '\0') {
+            if (!parse_kv_type(env_kv, kv_type)) {
+                fprintf(stderr, "invalid F8_KV_TYPE '%s' (expected q8_0 or q4_0)\n", env_kv);
+                return 1;
+            }
+        }
+    }
     if (pos_args.empty()) {
-        fprintf(stderr, "usage: bench_cuda <model.gguf> [max_ctx] [n_gen] [cpu_threads] [mtp_depth] [headroom_mib] [--ple <engram.gguf>]\n");
+        fprintf(stderr, "usage: bench_cuda <model.gguf> [max_ctx] [n_gen] [cpu_threads] [mtp_depth] [headroom_mib] [--ple <engram.gguf>] [--kv-type <q8_0|q4_0>]\n");
         return 1;
     }
     const std::string path = pos_args[0];
     const uint32_t max_ctx = pos_args.size() >= 2 ? uint32_t(std::atoi(pos_args[1].c_str())) : 262144;
     const int n_gen = pos_args.size() >= 3 ? std::atoi(pos_args[2].c_str()) : 128;
     const uint32_t cpu_threads = pos_args.size() >= 4 ? uint32_t(std::atoi(pos_args[3].c_str())) : 12;
-    const uint32_t mtp_depth = pos_args.size() >= 5 ? uint32_t(std::atoi(pos_args[4].c_str())) : 2;
+    const uint32_t raw_mtp = pos_args.size() >= 5 ? uint32_t(std::max(0, std::atoi(pos_args[4].c_str()))) : 2u;
+    const uint32_t mtp_depth = std::min<uint32_t>(raw_mtp, 7u);
     const uint32_t headroom_mib = pos_args.size() >= 6 ? uint32_t(std::atoi(pos_args[5].c_str())) : 830;
 
     try {
@@ -49,12 +77,14 @@ int main(int argc, char** argv) {
         ecfg.cpu_threads = cpu_threads;
         ecfg.mtp_draft_steps = mtp_depth;
         ecfg.vram_headroom_mib = headroom_mib;
+        ecfg.kv_type = kv_type;
 
         Timer t_init;
         Qwen4CudaEngine eng(m, ecfg);
         auto st0 = eng.stats();
-        printf("CUDA engine init: %.1f ms | threads=%u mtp=%u headroom=%uMiB | VRAM used: %.0f MiB (free %.0f MiB) | MoE cache: %u slots/layer (%u experts)\n",
-               t_init.ms(), cpu_threads, mtp_depth, headroom_mib,
+        printf("CUDA engine init: %.1f ms | kv=%s threads=%u mtp=%u headroom=%uMiB | VRAM used: %.0f MiB (free %.0f MiB) | MoE cache: %u slots/layer (%u experts)\n",
+               t_init.ms(), kv_type == KvQuantType::Q4_0 ? "Q4_0" : "Q8_0",
+               cpu_threads, mtp_depth, headroom_mib,
                double(st0.vram_used_bytes) / (1024.0 * 1024.0),
                double(st0.vram_free_bytes) / (1024.0 * 1024.0),
                st0.slots_per_layer, st0.cached_experts_total);

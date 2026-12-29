@@ -133,7 +133,7 @@ void launch_qsa_indexer_score(float* d_iq, const float* d_q_norm,
                               uint32_t rotary_dim, double theta, int32_t pos,
                               float eps, cudaStream_t stream);
 
-// Score B <= 4 tokens simultaneously against 256K Q8_0 pooled keys in ONE pass!
+// Score B <= 8 tokens simultaneously against 256K Q8_0 pooled keys in ONE pass!
 // d_scores has stride `scores_stride` (>= max_pools) per token.
 // Optional `d_pos_ptr` overrides `start_pos` on GPU for 100% graphable sparse layers!
 void launch_qsa_indexer_score_q8_batch(float* d_iq, const float* d_q_norm,
@@ -146,10 +146,17 @@ void launch_qsa_indexer_score_q8_batch(float* d_iq, const float* d_q_norm,
                                        float eps, cudaStream_t stream,
                                        const uint32_t* d_pos_ptr = nullptr);
 
-// Batched Split-K Flash-Decoding over union-gathered Q8_0 KV pool!
+// Batched Split-K Flash-Decoding over union-gathered Q8_0 or Q4_0 KV pool (B <= 8)!
 // Token t (0..B-1) attends to `tok_n_sel[t]` KV rows indexed via `tok_kv_map[t * map_stride + j]`.
 void launch_qsa_attn_q8_indexed(const float* d_q, const float* d_gate,
                                 const void* d_k_union_q8, const void* d_v_union_q8,
+                                const uint32_t* d_tok_kv_map, uint32_t map_stride,
+                                const uint32_t* d_tok_n_sel,
+                                float* d_att, uint32_t B,
+                                uint32_t n_heads, uint32_t n_kv_heads,
+                                uint32_t head_dim, cudaStream_t stream);
+void launch_qsa_attn_q4_indexed(const float* d_q, const float* d_gate,
+                                const void* d_k_union_q4, const void* d_v_union_q4,
                                 const uint32_t* d_tok_kv_map, uint32_t map_stride,
                                 const uint32_t* d_tok_n_sel,
                                 float* d_att, uint32_t B,
@@ -165,8 +172,7 @@ void launch_qsa_topk_filter(const float* d_scores, uint32_t n_pools, uint32_t k,
                             uint32_t* d_tie_idx, float* d_tie_val,
                             uint32_t max_ties, cudaStream_t stream);
 
-// GQA attention over `n_sel` gathered Q8_0 KV entries (K: [n_sel, kv_dim] in Q8_0,
-// V: [n_sel, kv_dim] in Q8_0) + sigmoid(gate) -> d_att[n_heads * head_dim].
+// GQA attention over `n_sel` gathered Q8_0 or Q4_0 KV entries + sigmoid(gate) -> d_att[n_heads * head_dim].
 void launch_qsa_attn_q8(const float* d_q, const float* d_gate,
                         const void* d_k_sel_q8, const void* d_v_sel_q8,
                         float* d_att, uint32_t n_sel,
@@ -174,6 +180,16 @@ void launch_qsa_attn_q8(const float* d_q, const float* d_gate,
                         cudaStream_t stream);
 void launch_qsa_attn_q8_dp(const float* d_q, const float* d_gate,
                            const void* d_k_sel_q8, const void* d_v_sel_q8,
+                           float* d_att, const uint32_t* d_n_sel_ptr,
+                           uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                           cudaStream_t stream);
+void launch_qsa_attn_q4(const float* d_q, const float* d_gate,
+                        const void* d_k_sel_q4, const void* d_v_sel_q4,
+                        float* d_att, uint32_t n_sel,
+                        uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                        cudaStream_t stream);
+void launch_qsa_attn_q4_dp(const float* d_q, const float* d_gate,
+                           const void* d_k_sel_q4, const void* d_v_sel_q4,
                            float* d_att, const uint32_t* d_n_sel_ptr,
                            uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
                            cudaStream_t stream);
@@ -227,11 +243,11 @@ void launch_argmax_with_margin_shortlist(
     const uint32_t* d_extra_ids, const uint32_t* d_n_extra, uint32_t max_extra,
     int32_t* d_out_id, float* d_out_margin,
     cudaStream_t stream);
-// Batched GPU argmax for B <= 4 rows of logits[B, vocab] -> d_out_ids[B] in 2 kernel launches!
+// Batched GPU argmax for B <= 8 rows of logits[B, vocab] -> d_out_ids[B] in 2 kernel launches!
 void launch_argmax_batch(const float* d_logits, int32_t* d_out_ids, uint32_t n,
                          uint32_t B, cudaStream_t stream);
-// Exact GPU Top-64 (sorted descending) for B <= 4 rows of logits[B, vocab] ->
-// d_out_vals[B * 64], d_out_ids[B * 64] (~0.04 ms, captures cleanly inside CUDA Graphs!).
+// Exact GPU Top-64 (sorted descending) for B <= 8 rows of logits[B, vocab] ->
+// d_out_vals[B * 64], d_out_ids[B * 64] (~0.05 ms, captures cleanly inside CUDA Graphs!).
 void launch_topk64_batch(const float* d_logits, float* d_out_vals, int32_t* d_out_ids,
                          uint32_t n, uint32_t B, cudaStream_t stream);
 
@@ -263,9 +279,19 @@ void launch_quantize_q8_0_to_paged(const float* d_sp_k, const float* d_sp_v,
                                    uint32_t start_pos, uint32_t kv_dim, uint32_t kv_row_bytes,
                                    uint32_t B, cudaStream_t stream,
                                    const uint32_t* d_pos_ptr = nullptr);
+void launch_quantize_q4_0_to_paged(const float* d_sp_k, const float* d_sp_v,
+                                   uint8_t* const* d_k_pages, uint8_t* const* d_v_pages,
+                                   uint32_t start_pos, uint32_t kv_dim, uint32_t kv_row_bytes,
+                                   uint32_t B, cudaStream_t stream,
+                                   const uint32_t* d_pos_ptr = nullptr);
 
 // Quantize B tokens of K & V directly into contiguous VRAM KV ring/direct buffer at (*d_slot_ptr + t).
 void launch_quantize_q8_0_kv_direct_dp(const float* d_sp_k, const float* d_sp_v,
+                                       uint8_t* d_k_direct, uint8_t* d_v_direct,
+                                       const uint32_t* d_slot_ptr, uint32_t kv_dim,
+                                       uint32_t kv_row_bytes, uint32_t B,
+                                       cudaStream_t stream);
+void launch_quantize_q4_0_kv_direct_dp(const float* d_sp_k, const float* d_sp_v,
                                        uint8_t* d_k_direct, uint8_t* d_v_direct,
                                        const uint32_t* d_slot_ptr, uint32_t kv_dim,
                                        uint32_t kv_row_bytes, uint32_t B,
@@ -305,10 +331,11 @@ void launch_qsa_indexer_score_and_topk_union_gpu(
     const uint32_t* d_pos_ptr = nullptr);
 
 // Fused batch indexer tail update + optional Q8_0 pool key quantization + optional MTP snapshots (1 kernel!).
+// When d_snap_base != nullptr, writes snapshots for t = 0..B-2 at d_snap_base + t * snap_stride.
 void launch_qsa_idx_tail_update_batch(const float* d_idx_k_raw, float* d_idx_raw_tail,
                                       const float* d_k_norm, uint8_t* d_idx_pool_q8,
                                       size_t idx_pool_row_bytes,
-                                      float* d_snap0, float* d_snap1, float* d_snap2,
+                                      float* d_snap_base, size_t snap_stride,
                                       uint32_t start_pos, uint32_t B, uint32_t idx_dim,
                                       uint32_t pool_sz, uint32_t rotary_dim, double theta,
                                       float eps, cudaStream_t stream,
@@ -350,8 +377,9 @@ void launch_qsa_gather_mapped_tail(uint8_t* const* d_k_pages, uint8_t* const* d_
                                    uint32_t kv_row_bytes, cudaStream_t stream,
                                    const uint32_t* d_pos_ptr = nullptr);
 
-// Quantize a single fp32 vector [n] (n % 32 == 0) into Q8_0 on CPU (for 256K RAM KV store).
+// Quantize a single fp32 vector [n] (n % 32 == 0) into Q8_0 or Q4_0 on CPU (for 256K RAM KV store).
 void quantize_row_q8_0_cpu(const float* src, void* dst, uint32_t n);
+void quantize_row_q4_0_cpu(const float* src, void* dst, uint32_t n);
 
 // ---- Batched kernels (B tokens, row-major [B, dim]) for fast prefill & MTP verify ----
 
@@ -383,12 +411,12 @@ void launch_hc_combine_add_batch(float* d_streams, const float* d_block_out,
                                  uint32_t hc, uint32_t hidden, uint32_t B,
                                  cudaStream_t stream);
 
+// When d_snap_base != nullptr, writes snapshots for t = 0..B-2 at d_snap_base + t * snap_stride.
 void launch_gdn_conv_silu_batch(const float* d_proj, const float* d_conv_w,
                                 float* d_conv_state, float* d_qkv,
                                 uint32_t conv_dim, uint32_t proj_stride,
                                 uint32_t kernel, uint32_t B, cudaStream_t stream,
-                                float* d_snap0 = nullptr, float* d_snap1 = nullptr,
-                                float* d_snap2 = nullptr);
+                                float* d_snap_base = nullptr, size_t snap_stride = 0);
 void launch_gdn_recurrent_gated_batch(const float* d_qkv, const float* d_proj,
                                       uint32_t proj_stride, uint32_t conv_dim,
                                       const float* d_ba, const float* d_dt_bias,
@@ -399,8 +427,8 @@ void launch_gdn_recurrent_gated_batch(const float* d_qkv, const float* d_proj,
                                       cudaStream_t stream,
                                       float* d_S_snap0 = nullptr, float* d_S_snap1 = nullptr);
 
-// State-only GDN replay from d_S_snap0 using saved (qkv, ba) for n_replay in {1, 2} tokens!
-// Allows single 63 MiB S_snap0 to support arbitrary MTP depth (2, 3, 4) with < 0.3 ms rollback!
+// State-only GDN replay from d_S_snap0 using saved (qkv, ba) for n_replay in 1..7 tokens!
+// Allows single 63 MiB S_snap0 to support arbitrary MTP depth (1..7) with < 0.5 ms rollback!
 void launch_gdn_state_replay(const float* d_S_src, float* d_S_dst,
                              const float* d_qkv_saved, const float* d_ba_saved,
                              const float* d_dt_bias, const float* d_ssm_a,
@@ -432,6 +460,12 @@ void launch_qsa_attn_q8_causal_batch(const float* d_q, const float* d_gate,
                                      uint32_t n_heads, uint32_t n_kv_heads,
                                      uint32_t head_dim, cudaStream_t stream,
                                      const uint32_t* d_pos_ptr = nullptr);
+void launch_qsa_attn_q4_causal_batch(const float* d_q, const float* d_gate,
+                                     const void* d_k_q4, const void* d_v_q4,
+                                     float* d_att, uint32_t start_pos, uint32_t B,
+                                     uint32_t n_heads, uint32_t n_kv_heads,
+                                     uint32_t head_dim, cudaStream_t stream,
+                                     const uint32_t* d_pos_ptr = nullptr);
 
 void launch_moe_route_batch(const float* d_logits, uint32_t* d_top_idx, float* d_top_w,
                             uint32_t n_experts, uint32_t k, bool norm_topk,
@@ -452,15 +486,15 @@ void launch_moe_gpu_hits_batch(
     const float* d_X, float* d_act_buf, float* d_sub_out,
     uint32_t hidden, uint32_t ff, uint32_t B, cudaStream_t stream);
 
-// Zero-memcpy by-value batched GPU MoE hits for small batches (B <= 4, e.g., MTP verify)!
+// Zero-memcpy by-value batched GPU MoE hits for small batches (B <= 8, e.g., MTP verify)!
 struct GpuSmallHitBatch {
     uint32_t n_tasks = 0;
-    uint32_t task_tok[32] = {};
-    size_t task_off[32] = {};
-    uint32_t tok_n_hits[4] = {};
-    uint32_t tok_tid[32] = {};
-    size_t tok_off[32] = {};
-    float tok_w[32] = {};
+    uint32_t task_tok[64] = {};
+    size_t task_off[64] = {};
+    uint32_t tok_n_hits[8] = {};
+    uint32_t tok_tid[64] = {};
+    size_t tok_off[64] = {};
+    float tok_w[64] = {};
 };
 
 void launch_moe_gpu_hits_small(
@@ -472,13 +506,13 @@ void launch_moe_gpu_hits_small(
     uint32_t hidden, uint32_t ff, uint32_t B, cudaStream_t stream,
     const void* d_X_q8_1_preq = nullptr);
 
-// Slot-grouped GPU MoE hits for B <= 4 (reads each shared VRAM expert ONCE across all hitting tokens!)
+// Slot-grouped GPU MoE hits for B <= 8 (reads each shared VRAM expert ONCE across all hitting tokens!)
 struct GpuGroupedHitBatch {
-    uint32_t n_slots = 0;            // unique VRAM slots hit (<= 32)
-    size_t slot_off[32] = {};        // byte offset inside d_pool
-    uint8_t slot_n_toks[32] = {};    // 1..4 tokens hitting this slot
-    uint8_t slot_tok[32 * 4] = {};   // token index (0..3)
-    float slot_w[32 * 4] = {};       // routing weight
+    uint32_t n_slots = 0;            // unique VRAM slots hit (<= 64)
+    size_t slot_off[64] = {};        // byte offset inside d_pool
+    uint8_t slot_n_toks[64] = {};    // 1..8 tokens hitting this slot
+    uint8_t slot_tok[64 * 8] = {};   // token index (0..7), stride 8 per slot
+    float slot_w[64 * 8] = {};       // routing weight, stride 8 per slot
 };
 
 void launch_moe_gpu_hits_grouped(
@@ -488,9 +522,10 @@ void launch_moe_gpu_hits_grouped(
     uint32_t down_type,
     const float* d_X, float* d_act_buf, float* d_sub_out,
     uint32_t hidden, uint32_t ff, cudaStream_t stream,
-    const void* d_X_q8_1_preq = nullptr);
+    const void* d_X_q8_1_preq = nullptr,
+    bool add_to_out = false);
 
-// 100% GPU-autonomous slot-grouped MoE for B <= 4 when all experts are preloaded in VRAM (slot == eid).
+// 100% GPU-autonomous slot-grouped MoE for B <= 8 when all experts are preloaded in VRAM (slot == eid).
 // Zero host sync, zero D2H router copy, static CUDA-Graph-safe grid, identical math to launch_moe_gpu_hits_grouped!
 void launch_moe_gpu_hits_grouped_dp(
     const uint8_t* d_pool,
@@ -551,6 +586,6 @@ void launch_qsa_prefill_paged_direct(
     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
     uint32_t kv_row_bytes,
     uint32_t rotary_dim, double theta, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream, bool is_q4_kv = false);
 
 }  // namespace f8::cu

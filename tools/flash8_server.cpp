@@ -7,6 +7,8 @@
 #include "model/cuda_engine.hpp"
 #include "server/http_server.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,8 +53,9 @@ static void usage() {
             "  --alias <name>       model id exposed in /v1/models (default qwen4-35b-a3b)\n"
             "  --headroom <mib>     VRAM headroom MiB below WDDM limit (default 830)\n"
             "  --cache-mib <mib>    cap VRAM MoE expert cache (default 0 = auto)\n"
-            "  --mtp-depth <n>      native blk.40 MTP draft depth 0..3 (default 2, 0=off)\n"
+            "  --mtp-depth <n>      native blk.40 MTP draft depth 0..7 (default 2, 0=off)\n"
             "  --no-mtp             disable native blk.40 MTP speculative decoding\n"
+            "  --kv-type <type>     QSA KV cache quant: q8_0 or q4_0 (default q8_0, or F8_KV_TYPE)\n"
             "  --slots <n>          concurrent cached conversation slots 1..32 (default 8)\n"
             "  --ram-slots-mib <n>  in-RAM session slot budget MiB (0=auto, <0=disk only)\n"
             "  --no-ram-slots       disable in-RAM session slots (disk/tmpfs only)\n"
@@ -68,8 +71,18 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(); return 1; }
     std::string model_path;
     std::string ple_path;
+    bool kv_type_set = false;
     CudaEngineConfig ecfg;
     ServerConfig scfg;
+
+    auto parse_kv_type = [](const std::string& raw, KvQuantType& out) -> bool {
+        std::string s = raw;
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        if (s == "q8_0" || s == "q8") { out = KvQuantType::Q8_0; return true; }
+        if (s == "q4_0" || s == "q4") { out = KvQuantType::Q4_0; return true; }
+        return false;
+    };
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -95,8 +108,15 @@ int main(int argc, char** argv) {
                 ecfg.mtp_draft_steps = 0;
             } else {
                 ecfg.enable_mtp = true;
-                ecfg.mtp_draft_steps = uint32_t(d > 3 ? 3 : d);
+                ecfg.mtp_draft_steps = uint32_t(d > 7 ? 7 : d);
             }
+        } else if (a == "--kv-type" && i + 1 < argc) {
+            std::string kt = argv[++i];
+            if (!parse_kv_type(kt, ecfg.kv_type)) {
+                fprintf(stderr, "invalid --kv-type '%s' (expected q8_0 or q4_0)\n", kt.c_str());
+                return 1;
+            }
+            kv_type_set = true;
         } else if (a == "--no-mtp") {
             ecfg.enable_mtp = false;
             ecfg.mtp_draft_steps = 0;
@@ -142,6 +162,14 @@ int main(int argc, char** argv) {
             ple_path = env_ple;
         }
     }
+    if (!kv_type_set) {
+        if (const char* env_kv = std::getenv("F8_KV_TYPE"); env_kv && env_kv[0] != '\0') {
+            if (!parse_kv_type(env_kv, ecfg.kv_type)) {
+                fprintf(stderr, "invalid F8_KV_TYPE '%s' (expected q8_0 or q4_0)\n", env_kv);
+                return 1;
+            }
+        }
+    }
 
     try {
         Timer t0;
@@ -172,8 +200,10 @@ int main(int argc, char** argv) {
             }
         }
         auto st = engine.stats();
-        printf("[flash8] CUDA+Hybrid engine ready in %.0f ms | ctx=%u | threads=%u | MTP=%s | VRAM=%.0f MiB (free %.0f MiB) | MoE cache=%u slots/layer (%u experts)\n",
-               t1.ms(), ecfg.max_ctx, ecfg.cpu_threads,
+        printf("[flash8] CUDA+Hybrid engine ready in %.0f ms | ctx=%u | kv=%s | threads=%u | MTP=%s | VRAM=%.0f MiB (free %.0f MiB) | MoE cache=%u slots/layer (%u experts)\n",
+               t1.ms(), ecfg.max_ctx,
+               ecfg.kv_type == KvQuantType::Q4_0 ? "Q4_0" : "Q8_0",
+               ecfg.cpu_threads,
                engine.has_mtp() ? ("blk.40 depth=" + std::to_string(ecfg.mtp_draft_steps)).c_str() : "off",
                double(st.vram_used_bytes) / (1024.0 * 1024.0),
                double(st.vram_free_bytes) / (1024.0 * 1024.0),

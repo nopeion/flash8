@@ -1271,10 +1271,10 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     std::vector<int32_t> batch_out;
                     if (engine.has_mtp() && rem >= 2) {
                         if (greedy_fast) {
-                            batch_out = engine.forward_speculative_greedy(tok, std::min<uint32_t>(4u, rem));
+                            batch_out = engine.forward_speculative_greedy(tok, std::min<uint32_t>(8u, rem));
                         } else if (sp.top_k <= 64) {
                             batch_out = engine.forward_speculative_topk(
-                                tok, std::min<uint32_t>(4u, rem),
+                                tok, std::min<uint32_t>(8u, rem),
                                 [&](uint32_t /*step*/, int32_t draft_id, const int32_t* ids,
                                     const float* vals, uint32_t nc) -> std::pair<bool, int32_t> {
                                     if (draft_id < 0) {
@@ -1284,7 +1284,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                                 });
                         } else {
                             batch_out = engine.forward_speculative(
-                                tok, std::min<uint32_t>(4u, rem),
+                                tok, std::min<uint32_t>(8u, rem),
                                 [&](uint32_t /*step*/, int32_t draft_id, const float* lg) -> std::pair<bool, int32_t> {
                                     if (draft_id < 0) {
                                         return {false, rt.sampler.sample(lg, model.cfg.vocab, sp, &seen)};

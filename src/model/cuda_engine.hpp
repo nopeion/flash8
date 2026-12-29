@@ -26,6 +26,11 @@
 
 namespace f8 {
 
+enum class KvQuantType : uint8_t {
+    Q8_0 = 0,  // 11.6 KiB/tok (exact default)
+    Q4_0 = 1,  // 6.2 KiB/tok (~1.89x smaller KV, ~2x more VRAM-resident context)
+};
+
 struct CudaEngineConfig {
     uint32_t max_ctx = 262144;         // 256K default for coding agents
     uint32_t cpu_threads = 12;         // 12 threads = DDR5 sweet spot on 8C/16T AVX-512 CPUs
@@ -34,7 +39,8 @@ struct CudaEngineConfig {
     uint32_t max_promotions_per_tok = 8;
     bool enable_dynamic_cache = true;
     bool enable_mtp = true;
-    uint32_t mtp_draft_steps = 2;      // 2-step native Qwen4 MTP speculative decoding
+    uint32_t mtp_draft_steps = 2;      // adaptive native Qwen4 MTP depth 1..7 (verify B <= 8)
+    KvQuantType kv_type = KvQuantType::Q8_0;
 };
 
 struct EngineStats {
@@ -95,10 +101,10 @@ public:
                     bool compute_logits = true);
 
     // Lossless MTP speculative greedy decode step (uses native blk.40 head).
-    // Feeds `token_id` + up to 2 drafted tokens into trunk in one batched B=3 pass,
-    // rolls back rejected tail states on GPU, and returns 1..3 verified tokens.
+    // Feeds `token_id` + up to 7 drafted tokens into trunk in one batched B<=8 pass,
+    // rolls back rejected tail states on GPU, and returns 1..8 verified tokens.
     bool has_mtp() const;
-    std::vector<int32_t> forward_speculative_greedy(int32_t token_id, uint32_t max_emit = 3);
+    std::vector<int32_t> forward_speculative_greedy(int32_t token_id, uint32_t max_emit = 8);
 
     // Lossless MTP speculative decoding with custom sampling callback (temperature > 0):
     //   verify_fn(step_idx, draft_id_or_neg1, logits_ptr) -> {accepted, emitted_token_id}
