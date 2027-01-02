@@ -365,9 +365,9 @@ static void test_gemm_m16_and_wide_q4k() {
         cudaFree(d_w); cudaFree(d_x); cudaFree(d_y);
     }
 
-    // 2. Wide in_cols = 19968 Q4_K GEMV & B=16 WMMA (Muse-Glimmer ffn_down exact width!)
+    // 2. Wide in_cols = 19968 Q4_K GEMV, B=5/12/16 INT8 TC m16, and B=32/70 INT8 TC 64x64 (Muse-Glimmer ffn_down exact width!)
     {
-        const uint32_t out_r = 64, in_c = 19968;
+        const uint32_t out_r = 70, in_c = 19968;
         const size_t row_b = (in_c / 256) * 144;
         std::vector<uint8_t> h_w(out_r * row_b);
         for (size_t r = 0; r < out_r; r++) {
@@ -384,7 +384,7 @@ static void test_gemm_m16_and_wide_q4k() {
         for (uint32_t r = 0; r < out_r; r++) {
             dequant_row(GGML_Q4_K, h_w.data() + r * row_b, h_w_f32.data() + r * in_c, in_c);
         }
-        for (uint32_t B : {1u, 16u}) {
+        for (uint32_t B : {1u, 5u, 12u, 16u, 32u, 70u}) {
             std::vector<float> h_x(B * in_c), h_ref(B * out_r, 0.0f), h_gpu(B * out_r);
             for (auto& x : h_x) x = dist(rng);
             for (uint32_t t = 0; t < B; t++) {
