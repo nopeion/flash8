@@ -65,6 +65,66 @@ static void test_pre_tokenize() {
     }
 }
 
+static void test_pre_tokenize_gpt4o() {
+    Tokenizer t;
+    t.pre_kind = PreTokenizerKind::Gpt4o;
+
+    // CamelCase splits on uppercase transition: "Hello", "World"
+    auto p1 = t.pre_tokenize("HelloWorld");
+    CHECK_EQ(p1.size(), size_t(2), "gpt4o HelloWorld count");
+    if (p1.size() == 2) {
+        CHECK_EQ(p1[0], std::string("Hello"), "gpt4o Hello");
+        CHECK_EQ(p1[1], std::string("World"), "gpt4o World");
+    }
+
+    // Greedy upper* lower+: "HTMLParser" stays 1 piece; all-caps "FOO" stays 1 piece
+    auto p2 = t.pre_tokenize("HTMLParser FOO");
+    CHECK_EQ(p2.size(), size_t(2), "gpt4o HTMLParser FOO count");
+    if (p2.size() == 2) {
+        CHECK_EQ(p2[0], std::string("HTMLParser"), "gpt4o HTMLParser");
+        CHECK_EQ(p2[1], std::string(" FOO"), "gpt4o FOO");
+    }
+
+    // Attached contractions (differs from Qwen2!)
+    auto p3 = t.pre_tokenize("don't it's WE'LL");
+    CHECK_EQ(p3.size(), size_t(3), "gpt4o attached contractions count");
+    if (p3.size() == 3) {
+        CHECK_EQ(p3[0], std::string("don't"), "gpt4o don't");
+        CHECK_EQ(p3[1], std::string(" it's"), "gpt4o it's");
+        CHECK_EQ(p3[2], std::string(" WE'LL"), "gpt4o WE'LL");
+    }
+
+    // 1-3 digit runs: "123456" -> "123", "456"
+    auto p4 = t.pre_tokenize("abc12345");
+    CHECK_EQ(p4.size(), size_t(3), "gpt4o 1-3 digits count");
+    if (p4.size() == 3) {
+        CHECK_EQ(p4[0], std::string("abc"), "gpt4o abc");
+        CHECK_EQ(p4[1], std::string("123"), "gpt4o 123");
+        CHECK_EQ(p4[2], std::string("45"), "gpt4o 45");
+    }
+
+    // Punctuation allows trailing '/' and newlines: "...///\n"
+    auto p5 = t.pre_tokenize("a...///\nb");
+    CHECK_EQ(p5.size(), size_t(3), "gpt4o punct trailing slash count");
+    if (p5.size() == 3) {
+        CHECK_EQ(p5[1], std::string("...///\n"), "gpt4o punct trailing slash");
+    }
+
+    // ignore_merges = false runs BPE rather than short-circuiting full-vocab piece
+    Tokenizer t2;
+    t2.pre_kind = PreTokenizerKind::Gpt4o;
+    t2.ignore_merges = false;
+    t2.vocab["a"] = 0;
+    t2.vocab["b"] = 1;
+    t2.vocab["ab"] = 2;
+    t2.id_to_token = {"a", "b", "ab"};
+    auto ids_no_merge = t2.encode("ab", false);
+    CHECK_EQ(ids_no_merge.size(), size_t(2), "ignore_merges=false without merge splits ab");
+    t2.ignore_merges = true;
+    auto ids_ignore = t2.encode("ab", false);
+    CHECK_EQ(ids_ignore.size(), size_t(1), "ignore_merges=true uses direct vocab hit");
+}
+
 static void test_bpe_synthetic() {
     // vocab: Ġh, Ġi + chars; merges: h+e, Ġ+h...
     Tokenizer t;
@@ -165,6 +225,8 @@ int main(int argc, char** argv) {
     test_byte_remap();
     printf("test_pre_tokenize...\n");
     test_pre_tokenize();
+    printf("test_pre_tokenize_gpt4o...\n");
+    test_pre_tokenize_gpt4o();
     printf("test_bpe_synthetic...\n");
     test_bpe_synthetic();
     const char* gguf_path = argc > 1 ? argv[1] : getenv("F8_TEST_GGUF");

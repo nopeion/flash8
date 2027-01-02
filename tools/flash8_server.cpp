@@ -5,6 +5,7 @@
 //               [--moe-profile <path> | --no-moe-profile]
 #include "core/common.hpp"
 #include "model/cuda_engine.hpp"
+#include "model/muse_cuda_engine.hpp"
 #include "server/http_server.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 
 using namespace f8;
@@ -50,12 +52,14 @@ static void usage() {
             "  --port <n>           HTTP port (default 8080)\n"
             "  --host <ip>          bind host (default 127.0.0.1)\n"
             "  --threads <n>        CPU MoE threads (default 12)\n"
-            "  --alias <name>       model id exposed in /v1/models (default qwen4-35b-a3b)\n"
+            "  --alias <name>       model id exposed in /v1/models (auto by architecture)\n"
             "  --headroom <mib>     VRAM headroom MiB below WDDM limit (default 830)\n"
             "  --cache-mib <mib>    cap VRAM MoE expert cache (default 0 = auto)\n"
-            "  --mtp-depth <n>      native blk.40 MTP draft depth 0..7 (default 2, 0=off)\n"
-            "  --no-mtp             disable native blk.40 MTP speculative decoding\n"
-            "  --kv-type <type>     QSA KV cache quant: q8_0 or q4_0 (default q8_0, or F8_KV_TYPE)\n"
+            "  --draft <path>       DFlash-2 speculative drafter GGUF (or F8_DRAFT_PATH env)\n"
+            "  --p-min <float>      optional DFlash-2 lattice confidence cutoff (default 0)\n"
+            "  --mtp-depth <n>      draft depth: 0..7 for Qwen4 MTP, 0..15 for DFlash-2 (0=off)\n"
+            "  --no-mtp             disable speculative decoding\n"
+            "  --kv-type <type>     KV cache quant: q8_0 or q4_0 (default q8_0, or F8_KV_TYPE)\n"
             "  --slots <n>          concurrent cached conversation slots 1..32 (default 8)\n"
             "  --ram-slots-mib <n>  in-RAM session slot budget MiB (0=auto, <0=disk only)\n"
             "  --no-ram-slots       disable in-RAM session slots (disk/tmpfs only)\n"
@@ -64,7 +68,7 @@ static void usage() {
             "  --no-moe-profile     disable auto warm MoE cache profile load/save\n"
             "  --api-key <secret>   require Authorization: Bearer <secret> (or F8_API_KEY env)\n"
             "  --ple <path>         external PLE/Engram GGUF table override (or F8_PLE_PATH env)\n"
-            "  --no-think           disable <think> prefix by default\n");
+            "  --no-think           disable high/xhigh reasoning by default\n");
 }
 
 int main(int argc, char** argv) {
@@ -72,6 +76,8 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string ple_path;
     bool kv_type_set = false;
+    bool alias_set = false;
+    bool mtp_depth_set = false;
     CudaEngineConfig ecfg;
     ServerConfig scfg;
 
@@ -97,18 +103,24 @@ int main(int argc, char** argv) {
             ecfg.cpu_threads = uint32_t(std::atoi(argv[++i]));
         } else if (a == "--alias" && i + 1 < argc) {
             scfg.model_alias = argv[++i];
+            alias_set = true;
         } else if (a == "--headroom" && i + 1 < argc) {
             ecfg.vram_headroom_mib = uint32_t(std::atoi(argv[++i]));
         } else if (a == "--cache-mib" && i + 1 < argc) {
             ecfg.max_moe_cache_mib = uint32_t(std::atoi(argv[++i]));
+        } else if (a == "--draft" && i + 1 < argc) {
+            ecfg.draft_path = argv[++i];
+        } else if (a == "--p-min" && i + 1 < argc) {
+            ecfg.dflash_p_min = std::max(0.0f, float(std::atof(argv[++i])));
         } else if (a == "--mtp-depth" && i + 1 < argc) {
             int d = std::atoi(argv[++i]);
+            mtp_depth_set = true;
             if (d <= 0) {
                 ecfg.enable_mtp = false;
                 ecfg.mtp_draft_steps = 0;
             } else {
                 ecfg.enable_mtp = true;
-                ecfg.mtp_draft_steps = uint32_t(d > 7 ? 7 : d);
+                ecfg.mtp_draft_steps = uint32_t(d > 15 ? 15 : d);
             }
         } else if (a == "--kv-type" && i + 1 < argc) {
             std::string kt = argv[++i];
@@ -120,6 +132,7 @@ int main(int argc, char** argv) {
         } else if (a == "--no-mtp") {
             ecfg.enable_mtp = false;
             ecfg.mtp_draft_steps = 0;
+            mtp_depth_set = true;
         } else if (a == "--slots" && i + 1 < argc) {
             int n = std::atoi(argv[++i]);
             if (n < 1) n = 1;
@@ -162,6 +175,11 @@ int main(int argc, char** argv) {
             ple_path = env_ple;
         }
     }
+    if (ecfg.draft_path.empty()) {
+        if (const char* env_dft = std::getenv("F8_DRAFT_PATH"); env_dft && env_dft[0] != '\0') {
+            ecfg.draft_path = env_dft;
+        }
+    }
     if (!kv_type_set) {
         if (const char* env_kv = std::getenv("F8_KV_TYPE"); env_kv && env_kv[0] != '\0') {
             if (!parse_kv_type(env_kv, ecfg.kv_type)) {
@@ -174,6 +192,64 @@ int main(int argc, char** argv) {
     try {
         Timer t0;
         printf("[flash8] loading %s ...\n", model_path.c_str());
+        fflush(stdout);
+
+        std::string arch;
+        {
+            GgufFile probe(model_path);
+            arch = probe.arch();
+        }
+
+        if (arch == "muse-glimmer") {
+            if (!alias_set) scfg.model_alias = "muse-glimmer-1.5-30b";
+            scfg.auto_moe_profile = false;
+            scfg.moe_profile_path.clear();
+
+            MuseModel model = MuseModel::load(model_path, true);
+            printf("[flash8] GGUF parsed in %.0f ms (arch=muse-glimmer, shards=%u)\n%s",
+                   t0.ms(), model.gguf->shard_count(), describe(model.cfg).c_str());
+
+            std::unique_ptr<DFlashModel> dflash;
+            if (!ecfg.draft_path.empty() && ecfg.enable_mtp) {
+                Timer td;
+                dflash = std::make_unique<DFlashModel>(DFlashModel::load(ecfg.draft_path));
+                printf("[flash8] DFlash-2 drafter parsed in %.0f ms: %s\n%s",
+                       td.ms(), ecfg.draft_path.c_str(), describe(dflash->cfg).c_str());
+                if (!mtp_depth_set) {
+                    ecfg.mtp_draft_steps = dflash->cfg.block_size > 1 ? (dflash->cfg.block_size - 1u) : 15u;
+                }
+            } else if (!mtp_depth_set) {
+                ecfg.mtp_draft_steps = 4u;  // N-gram suffix drafter default
+            }
+            fflush(stdout);
+
+            Timer t1;
+            MuseGlimmerCudaEngine engine(model, ecfg, dflash.get());
+            auto st = engine.stats();
+            std::string spec_label = "off";
+            if (engine.has_dflash()) {
+                spec_label = "DFlash-2 block=" + std::to_string(dflash->cfg.block_size) +
+                             " depth=" + std::to_string(ecfg.mtp_draft_steps);
+            } else if (engine.has_mtp()) {
+                spec_label = "ngram depth=" + std::to_string(ecfg.mtp_draft_steps);
+            }
+            printf("[flash8] Muse-Glimmer CUDA engine ready in %.0f ms | ctx=%u | kv=%s | spec=%s | VRAM=%.0f MiB (free %.0f MiB)\n",
+                   t1.ms(), ecfg.max_ctx,
+                   ecfg.kv_type == KvQuantType::Q4_0 ? "Q4_0" : "Q8_0",
+                   spec_label.c_str(),
+                   double(st.vram_used_bytes) / (1024.0 * 1024.0),
+                   double(st.vram_free_bytes) / (1024.0 * 1024.0));
+            fflush(stdout);
+
+            ServerModelInfo minfo;
+            minfo.arch = ModelArchKind::MuseGlimmer;
+            minfo.tokenizer = &model.tokenizer;
+            minfo.vocab = model.cfg.vocab;
+            return run_openai_server(minfo, engine, scfg);
+        }
+
+        // Default path: Qwen4-35B-A3B
+        if (ecfg.mtp_draft_steps > 7u) ecfg.mtp_draft_steps = 7u;
         if (!ple_path.empty()) {
             printf("[flash8] external PLE/Engram table: %s\n", ple_path.c_str());
         }

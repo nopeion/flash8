@@ -22,6 +22,7 @@
 #include "core/common.hpp"
 #include "format/json.hpp"
 #include "server/chat_template.hpp"
+#include "server/muse_chat_template.hpp"
 #include "server/sampler.hpp"
 #include "server/slot_cache.hpp"
 
@@ -432,7 +433,7 @@ struct ServerRuntime {
         health.ram_cache_mib = ram_slot_used_bytes / (1024u * 1024u);
     }
 
-    bool save_slot(SavedSlot& slot, const Qwen4CudaEngine& engine,
+    bool save_slot(SavedSlot& slot, const InferenceEngine& engine,
                    const char* kind_label, int slot_idx_or_neg1,
                    size_t protected_idx = size_t(-1)) {
         const size_t old_bytes = slot.mem_blob.size();
@@ -496,7 +497,7 @@ struct ServerRuntime {
         return false;
     }
 
-    static bool restore_slot(const SavedSlot& slot, Qwen4CudaEngine& engine,
+    static bool restore_slot(const SavedSlot& slot, InferenceEngine& engine,
                              const char*& out_medium) {
         if (!slot.mem_blob.empty()) {
             out_medium = "RAM";
@@ -507,7 +508,7 @@ struct ServerRuntime {
     }
 };
 
-void maybe_save_moe_profile(ServerRuntime& rt, Qwen4CudaEngine& engine,
+void maybe_save_moe_profile(ServerRuntime& rt, InferenceEngine& engine,
                             const ServerConfig& cfg, const EngineStats& est) {
     if (cfg.moe_profile_path.empty()) return;
     const uint64_t total_moe = est.moe_hits + est.moe_misses;
@@ -540,8 +541,15 @@ void maybe_save_moe_profile(ServerRuntime& rt, Qwen4CudaEngine& engine,
     }
 }
 
-void handle_client(ServerRuntime& rt, const Qwen4Model& model,
-                   Qwen4CudaEngine& engine, const ServerConfig& cfg, SocketFd cli) {
+int32_t find_special_id(const Tokenizer& tok, const char* key, int32_t fallback) {
+    auto it = tok.special.find(key);
+    return (it != tok.special.end()) ? it->second : fallback;
+}
+
+void handle_client(ServerRuntime& rt, const ServerModelInfo& model_info,
+                   InferenceEngine& engine, const ServerConfig& cfg, SocketFd cli) {
+    const Tokenizer& tokenizer = *model_info.tokenizer;
+    const bool is_muse = (model_info.arch == ModelArchKind::MuseGlimmer);
     // Guard against stalled idle clients while reading headers/body.
     set_socket_timeout(cli, SO_RCVTIMEO, 15000);
 
@@ -664,8 +672,11 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 has_max_tokens = true;
             }
 
-            const std::string effort = is_chat ? resolve_qwen4_effort(body, cfg.enable_thinking) : "off";
-            const bool thinking = is_chat && (effort != "off");
+            const std::string effort = is_chat
+                ? (is_muse ? resolve_muse_effort(body, cfg.enable_thinking)
+                           : resolve_qwen4_effort(body, cfg.enable_thinking))
+                : "off";
+            const bool thinking = is_chat && (is_muse ? (effort != "low") : (effort != "off"));
             bool preserve_thinking = true;
             if (const auto* pt = body.find("preserve_thinking"); pt && pt->kind == json::Value::Kind::Bool) {
                 preserve_thinking = pt->b;
@@ -674,7 +685,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             // Healthy thinking defaults only when the client omits sampling params.
             if (is_chat && !has_temp && thinking) {
                 sp.temperature = 0.6f;
-                if (!has_pres) sp.presence_penalty = 0.5f;
+                if (!is_muse && !has_pres) sp.presence_penalty = 0.5f;
             }
 
             bool reuse_prefix = true;
@@ -735,7 +746,9 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             std::vector<int32_t> prompt_ids;
 
             if (is_chat) {
-                EncodedChatPrompt enc = encode_qwen4_chat(model.tokenizer, *chat_body, effort, preserve_thinking);
+                EncodedChatPrompt enc = is_muse
+                    ? encode_muse_chat(tokenizer, *chat_body, effort, preserve_thinking)
+                    : encode_qwen4_chat(tokenizer, *chat_body, effort, preserve_thinking);
                 prompt_ids = enc.base_ids;
                 prompt_ids.insert(prompt_ids.end(), enc.tail_ids.begin(), enc.tail_ids.end());
                 if (reuse_prefix && !enc.base_ids.empty() && !enc.tail_ids.empty()) {
@@ -757,9 +770,11 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                         prompt = pv->arr[0].s;
                     }
                 }
-                prompt_ids = model.tokenizer.encode(prompt, true);
+                prompt_ids = tokenizer.encode(prompt, true);
             }
-            if (prompt_ids.empty()) prompt_ids.push_back(model.tokenizer.eos_id);
+            if (prompt_ids.empty()) {
+                prompt_ids.push_back(tokenizer.bos_id >= 0 ? tokenizer.bos_id : tokenizer.eos_id);
+            }
             if (!has_max_tokens && prompt_ids.size() + 1 < size_t(rt.max_ctx)) {
                 const size_t headroom = size_t(rt.max_ctx) - prompt_ids.size() - 1;
                 max_tokens = int(std::min<size_t>(size_t(max_tokens), std::max<size_t>(1, headroom)));
@@ -1174,15 +1189,26 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 return;
             }
 
-            if (!greedy_fast) tok = rt.sampler.sample(rt.logits.data(), model.cfg.vocab, sp);
+            if (!greedy_fast) tok = rt.sampler.sample(rt.logits.data(), model_info.vocab, sp);
             const double pp_ms = t_pp.ms();
 
             const std::string cid = (is_openai_cmpl ? "cmpl-f8-" : "chatcmpl-f8-") + std::to_string(cur_req_id);
             const int64_t created = unix_now();
-            const int32_t eos_id = model.tokenizer.eos_id;
-            const int32_t eot_id = 248044;              // <|endoftext|>
-            const int32_t tool_call_start_id = 248058;  // <tool_call>
-            const int32_t think_end_id = 248069;        // </think>
+            const int32_t eos_id = tokenizer.eos_id;
+            const int32_t eot_id = is_muse
+                ? (tokenizer.eot_id >= 0 ? tokenizer.eot_id : find_special_id(tokenizer, "<|eot|>", 200008))
+                : 248044;  // <|endoftext|>
+            const int32_t muse_end_text_id = is_muse
+                ? find_special_id(tokenizer, "<|end_of_text|>", eos_id >= 0 ? eos_id : 200001)
+                : -1;
+            const int32_t muse_eom_id = is_muse
+                ? (tokenizer.eom_id >= 0 ? tokenizer.eom_id : find_special_id(tokenizer, "<|eom|>", 200007))
+                : -1;
+            const int32_t muse_start_id = is_muse ? find_special_id(tokenizer, "<|start|>", 200022) : -1;
+            const int32_t muse_message_id = is_muse ? find_special_id(tokenizer, "<|message|>", 200023) : -1;
+            const int32_t tool_call_start_id = 248058;  // Qwen4 <tool_call>
+            const int32_t think_end_id = 248069;        // Qwen4 </think>
+            const int32_t special_penalty_floor = is_muse ? 200000 : 248044;
 
             if (stream_out && !sent_sse_hdr) {
                 if (!send_sse_headers(cli)) return;
@@ -1194,12 +1220,22 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             const size_t reserve_toks = (max_tokens > 0) ? size_t(std::min(max_tokens, 2048)) : 0u;
             gen_ids.reserve(reserve_toks);
             std::unordered_map<int32_t, uint32_t> seen;
-            bool in_think = is_chat && thinking;
+            bool in_think = is_chat && !is_muse && thinking;
             bool in_tool_call = false;
             bool hit_eos_or_stop = false;
+            MuseStreamParser muse_stream;
+            if (is_muse) {
+                muse_stream.start_id = muse_start_id;
+                muse_stream.message_id = muse_message_id;
+                muse_stream.eom_id = muse_eom_id;
+                muse_stream.eot_id = eot_id;
+                muse_stream.disable_tools = disable_tools;
+                muse_stream.end_of_text_id = muse_end_text_id;
+            }
             std::string full_gen;
             full_gen.reserve(reserve_toks * 4);
             std::string utf8_pending;
+            std::string utf8_pending_reasoning;
             std::string sse_buf;
             std::string sse_prefix;
             if (stream_out) {
@@ -1234,20 +1270,20 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 }
             }
 
-            auto flush_utf8_sse = [&]() -> bool {
-                const size_t ok_len = valid_utf8_prefix(utf8_pending);
+            auto flush_utf8_field = [&](std::string& pending, bool as_reasoning) -> bool {
+                const size_t ok_len = valid_utf8_prefix(pending);
                 if (ok_len == 0) return true;
                 sse_buf.clear();
                 sse_buf += sse_prefix;
                 if (is_chat) {
-                    sse_buf += in_think ? "\"reasoning_content\":\"" : "\"content\":\"";
+                    sse_buf += as_reasoning ? "\"reasoning_content\":\"" : "\"content\":\"";
                 }
-                if (ok_len == utf8_pending.size()) {
-                    sse_buf += json_escape(utf8_pending);
-                    utf8_pending.clear();
+                if (ok_len == pending.size()) {
+                    sse_buf += json_escape(pending);
+                    pending.clear();
                 } else {
-                    sse_buf += json_escape(utf8_pending.substr(0, ok_len));
-                    utf8_pending.erase(0, ok_len);
+                    sse_buf += json_escape(pending.substr(0, ok_len));
+                    pending.erase(0, ok_len);
                 }
                 if (is_chat) {
                     sse_buf += "\"},\"finish_reason\":null}]}\n\n";
@@ -1261,19 +1297,22 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                 }
                 return true;
             };
+            auto flush_utf8_sse = [&]() -> bool {
+                return flush_utf8_field(utf8_pending, in_think);
+            };
 
             auto emit_one_token = [&](int32_t tk) -> bool {
-                if (tk == eos_id || tk == eot_id) {
+                if (tk == eos_id || tk == eot_id || (is_muse && tk == muse_end_text_id)) {
                     hit_eos_or_stop = true;
                     return false;
                 }
                 if (engine.pos() >= engine.max_ctx() - 1) return false;
                 if (int(gen_ids.size()) >= max_tokens) return false;
                 gen_ids.push_back(tk);
-                // Never penalize special control tokens (<|im_end|>, </think>, <tool_call>, etc.).
-                if (tk >= 0 && tk < 248044) seen[tk]++;
+                // Never penalize special control tokens.
+                if (tk >= 0 && tk < special_penalty_floor) seen[tk]++;
                 single_tok[0] = tk;
-                std::string piece = model.tokenizer.decode(single_tok);
+                std::string piece = tokenizer.decode(single_tok);
                 full_gen += piece;
 
                 // Check custom stop sequences
@@ -1291,6 +1330,32 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                         if (!piece.empty()) {
                             utf8_pending += piece;
                             if (!flush_utf8_sse()) return false;
+                        }
+                    } else if (is_muse) {
+                        MuseStreamDelta d = muse_stream.feed(tk, piece);
+                        if (!d.reasoning_delta.empty()) {
+                            utf8_pending_reasoning += d.reasoning_delta;
+                            if (!flush_utf8_field(utf8_pending_reasoning, true)) return false;
+                        }
+                        if (!d.content_delta.empty()) {
+                            if (!flush_utf8_field(utf8_pending_reasoning, true)) return false;
+                            utf8_pending += d.content_delta;
+                            if (!flush_utf8_field(utf8_pending, false)) return false;
+                        }
+                        if (d.in_tool_call) {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (now - last_keepalive >= kSseKeepaliveInterval) {
+                                last_keepalive = now;
+                                if (!send_sse_keepalive(cli)) {
+                                    client_alive = false;
+                                    client_aborted = true;
+                                    return false;
+                                }
+                            }
+                        }
+                        if (d.stop_turn) {
+                            hit_eos_or_stop = true;
+                            return false;
                         }
                     } else if (tk == think_end_id && in_think) {
                         if (!flush_utf8_sse()) return false;
@@ -1331,6 +1396,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
             };
 
             Timer t_tg;
+            const uint32_t spec_cap = engine.max_spec_emit();
             if (client_alive && emit_one_token(tok)) {
                 while (int(gen_ids.size()) < max_tokens && client_alive) {
                     if (is_client_disconnected(cli)) {
@@ -1341,11 +1407,12 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                     const uint32_t rem = uint32_t(max_tokens - int(gen_ids.size()));
                     std::vector<int32_t> batch_out;
                     if (engine.has_mtp() && rem >= 2) {
+                        const uint32_t step_cap = std::min<uint32_t>(spec_cap, rem);
                         if (greedy_fast) {
-                            batch_out = engine.forward_speculative_greedy(tok, std::min<uint32_t>(8u, rem));
+                            batch_out = engine.forward_speculative_greedy(tok, step_cap);
                         } else if (sp.top_k <= 64) {
                             batch_out = engine.forward_speculative_topk(
-                                tok, std::min<uint32_t>(8u, rem),
+                                tok, step_cap,
                                 [&](uint32_t /*step*/, int32_t draft_id, const int32_t* ids,
                                     const float* vals, uint32_t nc) -> std::pair<bool, int32_t> {
                                     if (draft_id < 0) {
@@ -1355,12 +1422,12 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                                 });
                         } else {
                             batch_out = engine.forward_speculative(
-                                tok, std::min<uint32_t>(8u, rem),
+                                tok, step_cap,
                                 [&](uint32_t /*step*/, int32_t draft_id, const float* lg) -> std::pair<bool, int32_t> {
                                     if (draft_id < 0) {
-                                        return {false, rt.sampler.sample(lg, model.cfg.vocab, sp, &seen)};
+                                        return {false, rt.sampler.sample(lg, model_info.vocab, sp, &seen)};
                                     }
-                                    return rt.sampler.verify_or_resample(lg, model.cfg.vocab, draft_id, sp, &seen);
+                                    return rt.sampler.verify_or_resample(lg, model_info.vocab, draft_id, sp, &seen);
                                 });
                         }
                     } else {
@@ -1368,7 +1435,7 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                             batch_out.push_back(engine.forward_token(tok, true, nullptr));
                         } else {
                             engine.forward_token(tok, true, rt.logits.data());
-                            batch_out.push_back(rt.sampler.sample(rt.logits.data(), model.cfg.vocab, sp, &seen));
+                            batch_out.push_back(rt.sampler.sample(rt.logits.data(), model_info.vocab, sp, &seen));
                         }
                     }
                     bool keep_going = true;
@@ -1400,7 +1467,10 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
                                         (int(gen_ids.size()) >= max_tokens || engine.pos() >= engine.max_ctx() - 1);
                 if (is_chat) {
                     ParsedReply parsed;
-                    if (disable_tools) {
+                    if (is_muse) {
+                        parsed = parse_muse_reply(full_gen, disable_tools ? nullptr : active_tools);
+                        if (disable_tools) parsed.tool_calls.clear();
+                    } else if (disable_tools) {
                         std::string txt = full_gen;
                         if (thinking) {
                             const size_t end_th = txt.find("</think>");
@@ -1550,8 +1620,10 @@ void handle_client(ServerRuntime& rt, const Qwen4Model& model,
 
 }  // namespace
 
-int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
+int run_openai_server(const ServerModelInfo& model_info, InferenceEngine& engine,
                       const ServerConfig& cfg) {
+    F8_CHECK(model_info.tokenizer != nullptr && model_info.vocab > 0,
+             "run_openai_server: invalid ServerModelInfo");
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -1642,7 +1714,7 @@ int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
     }
     rt.max_ctx = engine.max_ctx();
     rt.mtp_enabled = engine.has_mtp();
-    rt.logits.resize(model.cfg.vocab);
+    rt.logits.resize(model_info.vocab);
     rt.sys_slot.path = (g_session_dir / (g_session_prefix + "sys.bin")).string();
     rt.learned_slot.path = (g_session_dir / (g_session_prefix + "learned.bin")).string();
     rt.update_health(engine.stats());
@@ -1677,7 +1749,7 @@ int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
         }
 
         try {
-            std::thread([&rt, &model, &engine, &cfg, cli]() {
+            std::thread([&rt, &model_info, &engine, &cfg, cli]() {
                 struct ConnGuard {
                     ServerRuntime& rt;
                     SocketFd s;
@@ -1689,7 +1761,7 @@ int run_openai_server(const Qwen4Model& model, Qwen4CudaEngine& engine,
                         }
                     }
                 } conn_guard{rt, cli};
-                handle_client(rt, model, engine, cfg, cli);
+                handle_client(rt, model_info, engine, cfg, cli);
             }).detach();
         } catch (...) {
             close_socket(cli);

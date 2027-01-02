@@ -89,11 +89,29 @@ std::string Tokenizer::byte_unmap(const std::string& remapped) {
 
 // ---- pre-tokenizer -----------------------------------------------------------
 
-// Emulates the HF Split regex
-//  (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|
+static size_t match_contraction_ci(std::string_view s, size_t pos) {
+    const size_t n = s.size();
+    if (pos >= n || s[pos] != '\'') return 0;
+    static const char* cons[] = {"s", "t", "re", "ve", "m", "ll", "d"};
+    for (const char* ct : cons) {
+        const size_t len = std::strlen(ct);
+        if (pos + 1 + len > n) continue;
+        bool ok = true;
+        for (size_t m = 0; m < len; m++) {
+            char a = s[pos + 1 + m];
+            if (a >= 'A' && a <= 'Z') a = char(a - 'A' + 'a');
+            if (a != ct[m]) { ok = false; break; }
+        }
+        if (ok) return 1 + len;
+    }
+    return 0;
+}
+
+// Emulates the HF Split regex for Qwen2 / Qwen3.5 / Qwen4:
+//  (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|
 //  ` ?`[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // with leftmost-first alternation and backtracking quantifiers.
-static size_t next_piece_len(std::string_view s, size_t i) {
+static size_t next_piece_len_qwen2(std::string_view s, size_t i) {
     const size_t n = s.size();
     size_t j = i;
     uint32_t c0 = utf8_next(s, j);
@@ -103,19 +121,8 @@ static size_t next_piece_len(std::string_view s, size_t i) {
     auto is_s = [](uint32_t c) { return uni::is_space(c); };
 
     // alt 1: contractions (?i)
-    if (c0 == '\'') {
-        static const char* cons[] = {"s", "t", "re", "ve", "m", "ll", "d"};
-        for (const char* ct : cons) {
-            size_t len = std::strlen(ct);
-            if (j + len > n) continue;
-            bool ok = true;
-            for (size_t m = 0; m < len; m++) {
-                char a = s[j + m];
-                if (a >= 'A' && a <= 'Z') a = char(a - 'A' + 'a');
-                if (a != ct[m]) { ok = false; break; }
-            }
-            if (ok) return 1 + len;
-        }
+    if (size_t clen = match_contraction_ci(s, i); clen > 0) {
+        return clen;
     }
 
     // codepoint-level cursor helper: scan a predicate
@@ -143,9 +150,7 @@ static size_t next_piece_len(std::string_view s, size_t i) {
 
     // alt 4: ` ?`[^\s\p{L}\p{N}]+[\r\n]*
     {
-        size_t start = i, after_space = i;
-        bool space_prefix = (c0 == ' ');
-        if (space_prefix) after_space = j;
+        size_t after_space = (c0 == ' ') ? j : i;
         size_t q = scan_while(after_space, [&](uint32_t c) {
             return !is_s(c) && !is_l(c) && !is_n(c);
         });
@@ -153,7 +158,6 @@ static size_t next_piece_len(std::string_view s, size_t i) {
             q = scan_while(q, [](uint32_t c) { return c == '\r' || c == '\n'; });
             return q - i;
         }
-        (void)start;
     }
 
     // whitespace run [i, e)
@@ -180,11 +184,145 @@ static size_t next_piece_len(std::string_view s, size_t i) {
     return size_t(j - i > 0 ? j - i : 1);  // safety: consume the char
 }
 
+// Emulates the o200k_base / GPT-4o / Llama-4 / Inkling2 pre-tokenizer regex:
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+// | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+// | \p{N}{1,3}
+// | ` ?`[^\s\p{L}\p{N}]+[\r\n/]*
+// | \s*[\r\n]+
+// | \s+(?!\S)
+// | \s+
+static size_t next_piece_len_gpt4o(std::string_view s, size_t i) {
+    const size_t n = s.size();
+    size_t j = i;
+    uint32_t c0 = utf8_next(s, j);
+
+    auto is_l = [](uint32_t c) { return uni::is_letter(c); };
+    auto is_n = [](uint32_t c) { return uni::is_number(c); };
+    auto is_s = [](uint32_t c) { return uni::is_space(c); };
+    auto is_u = [](uint32_t c) { return uni::is_upper_or_other(c); };
+    auto is_lo = [](uint32_t c) { return uni::is_lower_or_other(c); };
+
+    auto scan_while = [&](size_t from, auto pred) {
+        size_t q = from;
+        while (q < n) {
+            size_t q2 = q;
+            if (pred(utf8_next(s, q2))) q = q2;
+            else break;
+        }
+        return q;
+    };
+
+    // Match upper* lower+ with greedy upper* backtracking into overlapping {Lm,Lo,M}.
+    auto match_upper_star_lower_plus = [&](size_t start) -> size_t {
+        size_t q = start;
+        size_t last_both_end = 0;
+        while (q < n) {
+            size_t q2 = q;
+            uint32_t cp = utf8_next(s, q2);
+            if (is_u(cp)) {
+                if (is_lo(cp)) last_both_end = q2;
+                q = q2;
+            } else {
+                break;
+            }
+        }
+        const size_t l_end = scan_while(q, is_lo);
+        if (l_end > q) return l_end;
+        return last_both_end;  // 0 if no lower codepoint was seen
+    };
+
+    // Match upper+ lower*
+    auto match_upper_plus_lower_star = [&](size_t start) -> size_t {
+        const size_t u_end = scan_while(start, is_u);
+        if (u_end == start) return 0;
+        return scan_while(u_end, is_lo);
+    };
+
+    const bool can_prefix = (c0 != '\r' && c0 != '\n' && !is_l(c0) && !is_n(c0));
+
+    // alt 1: [^\r\n\p{L}\p{N}]? upper* lower+ (?i:contraction)?
+    size_t word_end = 0;
+    if (can_prefix && j < n) {
+        word_end = match_upper_star_lower_plus(j);
+    }
+    if (word_end == 0) {
+        word_end = match_upper_star_lower_plus(i);
+    }
+
+    // alt 2: [^\r\n\p{L}\p{N}]? upper+ lower* (?i:contraction)?
+    if (word_end == 0) {
+        if (can_prefix && j < n) {
+            word_end = match_upper_plus_lower_star(j);
+        }
+        if (word_end == 0) {
+            word_end = match_upper_plus_lower_star(i);
+        }
+    }
+
+    if (word_end > i) {
+        word_end += match_contraction_ci(s, word_end);
+        return word_end - i;
+    }
+
+    // alt 3: \p{N}{1,3}
+    if (is_n(c0)) {
+        size_t q = j;
+        for (int k = 1; k < 3 && q < n; k++) {
+            size_t q2 = q;
+            if (is_n(utf8_next(s, q2))) q = q2;
+            else break;
+        }
+        return q - i;
+    }
+
+    // alt 4: ` ?`[^\s\p{L}\p{N}]+[\r\n/]*
+    {
+        size_t after_space = (c0 == ' ') ? j : i;
+        size_t q = scan_while(after_space, [&](uint32_t c) {
+            return !is_s(c) && !is_l(c) && !is_n(c);
+        });
+        if (q > after_space) {
+            q = scan_while(q, [](uint32_t c) { return c == '\r' || c == '\n' || c == '/'; });
+            return q - i;
+        }
+    }
+
+    // whitespace run [i, e)
+    size_t e = scan_while(i, is_s);
+    if (e > i) {
+        // alt 5: \s*[\r\n]+
+        size_t last_nl_end = 0;
+        for (size_t q = i; q < e;) {
+            size_t q2 = q;
+            uint32_t c = utf8_next(s, q2);
+            if (c == '\r' || c == '\n') last_nl_end = q2;
+            q = q2;
+        }
+        if (last_nl_end > i) return last_nl_end - i;
+
+        // alt 6: \s+(?!\S)
+        if (e == n) return e - i;
+        if (e - i >= 2) return e - i - 1;
+
+        // alt 7: \s+
+        return e - i;
+    }
+
+    return size_t(j - i > 0 ? j - i : 1);
+}
+
+static size_t next_piece_len(PreTokenizerKind kind, std::string_view s, size_t i) {
+    return kind == PreTokenizerKind::Gpt4o
+               ? next_piece_len_gpt4o(s, i)
+               : next_piece_len_qwen2(s, i);
+}
+
 std::vector<std::string> Tokenizer::pre_tokenize(const std::string& text) const {
     std::vector<std::string> pieces;
     size_t i = 0;
     while (i < text.size()) {
-        size_t len = next_piece_len(text, i);
+        size_t len = next_piece_len(pre_kind, text, i);
         pieces.emplace_back(text.substr(i, len));
         i += len;
     }
@@ -357,13 +495,15 @@ static void encode_plain_view(const Tokenizer& self,
     size_t i = 0;
     const size_t n = text.size();
     while (i < n) {
-        const size_t len = next_piece_len(text, i);
+        const size_t len = next_piece_len(self.pre_kind, text, i);
         byte_remap_into(std::string_view(text.data() + i, len), remapped);
         i += len;
-        auto it = self.vocab.find(remapped);
-        if (it != self.vocab.end()) {  // ignore_merges = true
-            out.push_back(it->second);
-            continue;
+        if (self.ignore_merges) {
+            auto it = self.vocab.find(remapped);
+            if (it != self.vocab.end()) {
+                out.push_back(it->second);
+                continue;
+            }
         }
         bpe_into(self, remapped, out, tmp_key, syms, heap_buf);
     }
@@ -620,7 +760,23 @@ Tokenizer Tokenizer::from_gguf(const GgufFile& g) {
         }
     }
 
+    t.bos_id = int32_t(kv_u64(g, "tokenizer.ggml.bos_token_id", uint64_t(-1)));
     t.eos_id = int32_t(kv_u64(g, "tokenizer.ggml.eos_token_id", uint64_t(-1)));
+    t.eot_id = int32_t(kv_u64(g, "tokenizer.ggml.eot_token_id", uint64_t(-1)));
+    t.eom_id = int32_t(kv_u64(g, "tokenizer.ggml.eom_token_id", uint64_t(-1)));
+    t.mask_id = int32_t(kv_u64(g, "tokenizer.ggml.mask_token_id", uint64_t(-1)));
+
+    const std::string pre = kv_str(g, "tokenizer.ggml.pre", "");
+    if (pre == "inkling2") {
+        t.pre_kind = PreTokenizerKind::Gpt4o;
+        t.ignore_merges = true;
+    } else if (pre == "llama4" || pre == "gpt-4o" || pre == "kanana2" || pre == "talkie") {
+        t.pre_kind = PreTokenizerKind::Gpt4o;
+        t.ignore_merges = false;
+    } else {
+        t.pre_kind = PreTokenizerKind::Qwen2;
+        t.ignore_merges = true;
+    }
     return t;
 }
 

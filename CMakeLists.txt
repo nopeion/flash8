@@ -22,6 +22,7 @@ add_library(f8_common STATIC
     src/model/config.cpp
     src/model/gdn_layer.cpp
     src/model/model.cpp
+    src/model/muse_model.cpp
     src/ops/cpu/attn.cpp
     src/ops/cpu/indexer.cpp
     src/ops/cpu/basic.cpp
@@ -92,11 +93,14 @@ if(F8_WITH_CUDA)
         src/ops/cuda/cuda_gdn_hc.cu
         src/ops/cuda/cuda_qsa.cu
         src/ops/cuda/cuda_moe.cu
+        src/ops/cuda/cuda_dense.cu
+        src/ops/cuda/cuda_dflash.cu
         src/model/cuda_engine_init.cpp
         src/model/cuda_engine_decode.cpp
         src/model/cuda_engine_prefill.cpp
         src/model/cuda_engine_spec.cpp
         src/model/cuda_engine_session.cpp
+        src/model/muse_cuda_engine.cpp
     )
     target_include_directories(f8_cuda PUBLIC src)
     target_link_libraries(f8_cuda PUBLIC f8_common CUDA::cudart)
@@ -109,6 +113,10 @@ if(F8_WITH_CUDA)
 
     add_executable(test_cuda_smoke tests/cuda_smoke.cu)
     add_test(NAME cuda_smoke COMMAND test_cuda_smoke)
+
+    add_executable(test_muse_cuda tests/test_muse_cuda.cpp)
+    target_link_libraries(test_muse_cuda PRIVATE f8_cuda Threads::Threads)
+    add_test(NAME muse_cuda COMMAND test_muse_cuda)
 
     add_executable(hwbench tools/hwbench.cu)
 

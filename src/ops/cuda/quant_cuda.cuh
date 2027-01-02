@@ -589,4 +589,119 @@ void launch_qsa_prefill_paged_direct(
     uint32_t rotary_dim, double theta, float eps,
     cudaStream_t stream, bool is_q4_kv = false);
 
+// ---- Muse-Glimmer-1.5-30B Dense Transformer Kernels (src/ops/cuda/cuda_dense.cu) ----
+
+// Standard RMSNorm for B rows of [hidden]. When d_weight == nullptr, computes weightless RMSNorm.
+void launch_rmsnorm(const float* d_in, const float* d_weight, float* d_out,
+                    uint32_t hidden, uint32_t B, float eps, cudaStream_t stream);
+
+// Fused per-head Q/K RMSNorm + optional NORM RoPE (interleaved (2d,2d+1)) + KV quantize & store.
+// When is_swa is true: applies NORM RoPE at (pos + t) and writes to ring slot ((pos + t) % ring_cap).
+// When is_swa is false: NoPE (zero RoPE), writes to contiguous slot (pos + t).
+// When d_pos_ptr != nullptr: reads start_pos from GPU device memory (100% CUDA-Graph capture safe).
+void launch_muse_qk_norm_rope_kv_store(
+    float* d_q, float* d_k, const float* d_v,
+    const float* d_q_norm, const float* d_k_norm,
+    void* d_k_cache, void* d_v_cache,
+    uint32_t B, uint32_t start_pos, const uint32_t* d_pos_ptr,
+    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    bool is_swa, uint32_t ring_cap, double rope_theta, float rms_eps,
+    bool is_q4_kv, cudaStream_t stream);
+
+// Split-K FlashAttention decode/verify for B <= 16, GQA (n_heads / n_kv_heads), head_dim = 128,
+// Q8_0 or Q4_0 KV cache (SWA ring or global contiguous), fused with sigmoid(d_gate) epilogue.
+// Output written to d_att[B, n_heads * head_dim]. Supports d_pos_ptr for CUDA-Graph capture.
+void launch_muse_attn_decode(
+    const float* d_q, const float* d_gate,
+    const void* d_k_cache, const void* d_v_cache,
+    float* d_att, uint32_t B, uint32_t start_pos, const uint32_t* d_pos_ptr,
+    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    bool is_swa, uint32_t sliding_window, uint32_t ring_cap,
+    bool is_q4_kv, cudaStream_t stream);
+
+// Causal FlashAttention prefill for B <= 512, GQA, head_dim = 128, Q8_0 or Q4_0 KV cache,
+// both SWA ring (window = sliding_window, ring_cap) and global contiguous, fused with sigmoid(d_gate).
+void launch_muse_attn_prefill(
+    const float* d_q, const float* d_gate,
+    const void* d_k_cache, const void* d_v_cache,
+    float* d_att, uint32_t B, uint32_t start_pos,
+    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    bool is_swa, uint32_t sliding_window, uint32_t ring_cap,
+    bool is_q4_kv, cudaStream_t stream);
+
+// In-place logit scaling + optional tanh softcap:
+//   x = x * scale; if (softcap > 0) x = softcap * tanhf(x / softcap);
+void launch_logit_scale_softcap(float* d_logits, uint32_t vocab, uint32_t B,
+                                float logit_scale, float softcap, cudaStream_t stream);
+
+// Copy target residual d_inpL[B, hidden] into interleaved d_feats_dst[B, n_taps * hidden]
+// at channel offset tap_idx * hidden (for DFlash-2 target feature capture).
+void launch_extract_target_layer(const float* d_inpL, float* d_feats_dst,
+                                 uint32_t hidden, uint32_t B,
+                                 uint32_t tap_idx, uint32_t n_taps,
+                                 cudaStream_t stream);
+
+// ---- DFlash-2 Block-Diffusion Speculative Drafter Kernels (src/ops/cuda/cuda_dflash.cu) ----
+
+// Inject committed context K, V into DFlash FP16 KV ring:
+// applies optional per-head attn_k_norm + NEOX RoPE (d, d + head_dim/2) at (start_pos + t),
+// stores FP16 K, V at ring slot (start_pos + t) % ring_cap, and records d_ring_pos[slot] = start_pos + t.
+void launch_dflash_inject_kv(
+    float* d_k, const float* d_v, const float* d_k_norm,
+    uint16_t* d_k_ring_f16, uint16_t* d_v_ring_f16, int32_t* d_ring_pos,
+    uint32_t B, uint32_t start_pos, uint32_t n_kv_heads, uint32_t head_dim,
+    uint32_t ring_cap, double rope_theta, float rms_eps, cudaStream_t stream);
+
+// Noise-block per-head optional Q/K RMSNorm + NEOX RoPE (d, d + head_dim/2) at (start_pos + t).
+void launch_dflash_qk_norm_rope_neox(
+    float* d_q, float* d_k,
+    const float* d_q_norm, const float* d_k_norm,
+    uint32_t B, uint32_t start_pos,
+    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    double rope_theta, float rms_eps, cudaStream_t stream);
+
+// Exact DFlash-2 dynamic grouped causal conv1d over a single block of B tokens:
+//   d_hidden:  [B, hidden]
+//   d_dynamic: [B, 2 * kernel_size * (hidden / group_size)]
+//   d_base:    [2, kernel_size, hidden] (F32, flattened from ggml [hidden, kernel_size, 2])
+//   side:      0 (pre-op) or 1 (post-op)
+//   d_out:     [B, hidden] (must not alias d_hidden)
+void launch_dflash2_conv(
+    const float* d_hidden, const float* d_dynamic, const float* d_base,
+    float* d_out, uint32_t hidden, uint32_t B,
+    uint32_t kernel_size, uint32_t group_size, uint32_t side,
+    cudaStream_t stream);
+
+// Non-causal DFlash-2 block-diffusion attention over committed FP16 context ring + ephemeral FP32 noise block:
+// Query t in [0..B-1] at q_pos = block_pos0 + t attends to:
+//   1) Every ring slot s in [0..ring_cap) where k_pos = d_ring_pos[s] >= 0,
+//      k_pos < int32_t(block_pos0), and (int32_t(block_pos0 + t) - k_pos) < int32_t(sliding_window).
+//   2) Every noise-block token u in [0..B-1] bidirectionally (d_k_noise, d_v_noise).
+void launch_dflash_attn_noncausal(
+    const float* d_q,
+    const uint16_t* d_k_ring_f16, const uint16_t* d_v_ring_f16, const int32_t* d_ring_pos,
+    const float* d_k_noise, const float* d_v_noise,
+    float* d_att, uint32_t B, uint32_t block_pos0,
+    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    uint32_t sliding_window, uint32_t ring_cap, cudaStream_t stream);
+
+// Exact DFlash-2 selector lattice on GPU for a single block of B tokens (2 <= B <= 16):
+//   - Extracts Top-K (top_k <= 32, typically 16) candidates & unary logits from d_logits[1..B-1, vocab].
+//   - Evaluates bilinear transition scores using BF16 d_selector_prev[vocab, rank],
+//     BF16 d_selector_next[vocab, rank], and FP32 d_gate[B, rank], plus unary logits
+//     and optional post-correction tanh softcap.
+//   - Outputs compact arrays ready for tiny D2H copy (~16 KB):
+//       d_cand_ids[(B - 1) * top_k]
+//       d_scores  [(B - 1) * top_k * top_k]  (for pos 1, rows 0..top_k-1 hold identical anchor scores)
+void launch_dflash2_selector_lattice(
+    const float* d_logits,
+    const float* d_gate,
+    const uint16_t* d_selector_prev_bf16,
+    const uint16_t* d_selector_next_bf16,
+    int32_t anchor_tok,
+    uint32_t B, uint32_t vocab, uint32_t rank, uint32_t top_k,
+    bool softcap_post, float softcap,
+    int32_t* d_cand_ids, float* d_scores,
+    cudaStream_t stream);
+
 }  // namespace f8::cu

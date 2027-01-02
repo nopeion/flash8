@@ -48,7 +48,12 @@ def fmt(name, ranges):
 def main():
     letters = category_ranges(lambda c: c.startswith("L"))
     numbers = category_ranges(lambda c: c.startswith("N"))
-    print(f"letter ranges: {len(letters)}, number ranges: {len(numbers)}")
+    upper_other = category_ranges(lambda c: c in ("Lu", "Lt", "Lm", "Lo") or c.startswith("M"))
+    lower_other = category_ranges(lambda c: c in ("Ll", "Lm", "Lo") or c.startswith("M"))
+    print(
+        f"letter ranges: {len(letters)}, number ranges: {len(numbers)}, "
+        f"upper_other: {len(upper_other)}, lower_other: {len(lower_other)}"
+    )
 
     path = Path(__file__).resolve().parent.parent / "src" / "format" / "unicode.hpp"
     text = path.read_text(encoding="utf-8")
@@ -58,9 +63,11 @@ def main():
     if i < 0 or j < 0:
         sys.exit("GENERATED markers not found in unicode.hpp")
     new_block = (
-        f"{begin} — placeholder ASCII-only tables\n"
+        f"{begin}\n"
         f"{fmt('kLetters', letters)}\n"
         f"{fmt('kNumbers', numbers)}\n"
+        f"{fmt('kUpperOrOther', upper_other)}\n"
+        f"{fmt('kLowerOrOther', lower_other)}\n"
         f"{end}"
     )
     path.write_text(text[:i] + new_block + text[j + len(end):], encoding="utf-8")

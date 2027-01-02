@@ -16,7 +16,7 @@
 namespace f8::cu {
 
 // ---- Read-only L1/texture LUTs (32 parallel lanes/cycle on Ada sm_89!) ------
-// CRITICAL: Do NOT use __constant__ for per-lane divergent LUT indexing — NVIDIA
+// CRITICAL: Do NOT use __constant__ for per-lane divergent LUT indexing - NVIDIA
 // constant cache has only 1 broadcast port/warp and serializes 32-way divergent
 // reads by 32x! __device__ + __ldg() routes through the 128 KB L1 read-only cache!
 
@@ -168,11 +168,83 @@ static __device__ const double c_qwen4_inv_freq[32] = {
     1.6548170999431814E-07,
 };
 
+// Precomputed Muse-Glimmer / DFlash-2 RoPE inverse frequencies: pow(500000.0, -2.0 * d / 128.0).
+static __device__ const double c_muse_inv_freq[64] = {
+    1.0,
+    0.81462453533997149,
+    0.66361313358344061,
+    0.54059553924663618,
+    0.44038239251201826,
+    0.35874630387100516,
+    0.29224354128265412,
+    0.23806875700729004,
+    0.19393665201053973,
+    0.15798555517513328,
+    0.12869891019023307,
+    0.10484129047933349,
+    0.085406288687061504,
+    0.06957405936916969,
+    0.056676735584979768,
+    0.046170259528971514,
+    0.037611426085383978,
+    0.03063918999357231,
+    0.024959436404248021,
+    0.020332569087857816,
+    0.016563409712611524,
+    0.013492959855986011,
+    0.010991696191053277,
+    0.0089541054007290989,
+    0.0072942339717056561,
+    0.0059420620046282587,
+    0.0048405495239895224,
+    0.0039432304178117488,
+    0.0032122522563848466,
+    0.0026167794978855794,
+    0.0021316927849055143,
+    0.0017365292544437412,
+    0.0014146193449567462,
+    0.0011523836100180073,
+    0.00093875996600605512,
+    0.0007647369051735576,
+    0.00062297344699848647,
+    0.00050748945581439296,
+    0.00041341335833628344,
+    0.00033677667028191847,
+    0.00027434653924669398,
+    0.00022348942119242731,
+    0.0001820599672521602,
+    0.00014831051660103119,
+    0.00012081738488894366,
+    9.8420806034574636e-05,
+    8.0176003923730018e-05,
+    6.5313339979425725e-05,
+    5.3205851162165353e-05,
+    4.3342791292689056e-05,
+    3.5308101016448802e-05,
+    2.8762845096658642e-05,
+    2.3430919339970811e-05,
+    1.9087401820348642e-05,
+    1.5549065789167007e-05,
+    1.2666650427100557e-05,
+    1.0318564143997223e-05,
+    8.4057554851142031e-06,
+    6.8475346360448645e-06,
+    5.5781697648479523e-06,
+    4.544113954341016e-06,
+    3.701746716454487e-06,
+    3.0155336966968278e-06,
+    2.4565277220263979e-06,
+};
+
 __device__ __forceinline__ void d_rope_sincos(int32_t pos, uint32_t d,
                                               uint32_t rotary_dim, double theta,
                                               float& cs, float& sn) {
     if (rotary_dim == 64u && theta == 1e7 && d < 32u) {
         double ang = double(pos) * __ldg(&c_qwen4_inv_freq[d]);
+        ang -= floor(ang * 0.15915494309189533577) * 6.28318530717958647692;
+        __sincosf(float(ang), &sn, &cs);
+    } else if (rotary_dim == 128u && theta == 500000.0 && d < 64u) {
+        double ang = double(pos) * __ldg(&c_muse_inv_freq[d]);
         ang -= floor(ang * 0.15915494309189533577) * 6.28318530717958647692;
         __sincosf(float(ang), &sn, &cs);
     } else {
@@ -204,13 +276,15 @@ struct alignas(8) DBlockQ8_1 {
 static_assert(sizeof(DBlockQ8_1) == 40, "DBlockQ8_1 must be 40 bytes");
 // Shared internal scratch limits & pointers (defined in cuda_gemm.cu).
 static constexpr int      kWarpsPerBlock  = 4;
-static constexpr uint32_t kX_Q8_1MaxBlks  = 8u * (8192u / 32u);    // 2048 blocks (80 KB, covers B=8, in_cols=8192)
-static constexpr uint32_t kActQ8_1MaxBlks = 512u * (512u / 32u);    // 8192 blocks (320 KB, covers grouped stride 8 * 64)
-static constexpr uint32_t kMaxUAction     = 8u * 520u;              // 4160 bytes
+static constexpr uint32_t kX_Q8_1MaxCols  = 36864u;
+static constexpr uint32_t kX_Q8_1MaxBlks  = 16u * (kX_Q8_1MaxCols / 32u);  // 18,432 blocks (720 KB, covers B<=16, in_cols<=36864)
+static constexpr uint32_t kActQ8_1MaxBlks = 512u * (512u / 32u);           // 8192 blocks (320 KB, covers grouped stride 8 * 64)
+static constexpr uint32_t kMaxUAction     = 8u * 520u;                     // 4160 bytes
 static constexpr uint32_t kGqaSplits      = 24;
 static constexpr uint32_t kArgmaxBlks     = 128;
 static constexpr uint32_t kTopkBinsConst  = 2048;
 static constexpr uint32_t kTopk64Blks     = 128;
+static constexpr uint32_t kMaxBatchScratch = 16u;
 
 extern DBlockQ8_1*         g_x_q8_1;
 extern DBlockQ8_1*         g_act_q8_1;

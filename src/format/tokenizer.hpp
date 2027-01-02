@@ -13,12 +13,23 @@
 
 namespace f8 {
 
+enum class PreTokenizerKind : uint8_t {
+    Qwen2 = 0,  // Qwen3.5 / Qwen4 (single-digit \p{N}, leading contractions)
+    Gpt4o = 1,  // o200k_base (Llama-4 / inkling2 / Muse-Glimmer)
+};
+
 struct Tokenizer {
     std::unordered_map<std::string, int32_t> vocab;      // remapped token -> id
     std::vector<std::string> id_to_token;                // id -> token string
     std::unordered_map<uint64_t, int32_t> merge_rank;    // pack(a,b) -> rank
     std::unordered_map<std::string, int32_t> special;    // added special tokens
+    int32_t bos_id = -1;
     int32_t eos_id = -1;
+    int32_t eot_id = -1;
+    int32_t eom_id = -1;
+    int32_t mask_id = -1;
+    PreTokenizerKind pre_kind = PreTokenizerKind::Qwen2;
+    bool ignore_merges = true;
 
     // Load from a HF tokenizer.json or directly from GGUF metadata.
     static Tokenizer from_json_file(const std::string& path);

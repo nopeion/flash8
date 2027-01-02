@@ -265,11 +265,41 @@ double kv_f64(const GgufFile& g, const std::string& key, double def) {
     return def;
 }
 
+bool kv_bool(const GgufFile& g, const std::string& key, bool def) {
+    auto it = g.kvs().find(key);
+    if (it == g.kvs().end()) return def;
+    if (auto* b = std::get_if<bool>(&it->second.v)) return *b;
+    if (auto* u = std::get_if<uint64_t>(&it->second.v)) return *u != 0;
+    return def;
+}
+
 std::string kv_str(const GgufFile& g, const std::string& key, const std::string& def) {
     auto it = g.kvs().find(key);
     if (it == g.kvs().end()) return def;
     if (auto* s = std::get_if<std::string>(&it->second.v)) return *s;
     return def;
+}
+
+std::vector<int32_t> kv_i32_arr(const GgufFile& g, const std::string& key) {
+    std::vector<int32_t> out;
+    auto it = g.kvs().find(key);
+    if (it == g.kvs().end() || it->second.type != GGUF_ARRAY) return out;
+    out.reserve(it->second.arr.size());
+    for (uint64_t u : it->second.arr) {
+        out.push_back(static_cast<int32_t>(static_cast<int64_t>(u)));
+    }
+    return out;
+}
+
+std::vector<uint8_t> kv_bool_arr(const GgufFile& g, const std::string& key) {
+    std::vector<uint8_t> out;
+    auto it = g.kvs().find(key);
+    if (it == g.kvs().end() || it->second.type != GGUF_ARRAY) return out;
+    out.reserve(it->second.arr.size());
+    for (uint64_t u : it->second.arr) {
+        out.push_back(u != 0 ? uint8_t(1) : uint8_t(0));
+    }
+    return out;
 }
 
 }  // namespace f8

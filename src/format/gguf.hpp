@@ -140,7 +140,10 @@ private:
 // helpers to pull common KV shapes
 uint64_t kv_u64(const GgufFile& g, const std::string& key, uint64_t def = 0);
 double kv_f64(const GgufFile& g, const std::string& key, double def = 0);
+bool kv_bool(const GgufFile& g, const std::string& key, bool def = false);
 std::string kv_str(const GgufFile& g, const std::string& key, const std::string& def = "");
+std::vector<int32_t> kv_i32_arr(const GgufFile& g, const std::string& key);
+std::vector<uint8_t> kv_bool_arr(const GgufFile& g, const std::string& key);
 uint64_t tensor_nbytes(const TensorInfo& t);
 
 }  // namespace f8
