@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 
 namespace f8 {
 
@@ -108,9 +109,16 @@ uint64_t tensor_nbytes(const TensorInfo& t) {
     const TypeLayout* lay = ggml_layout(t.type);
     F8_CHECK(lay, ("unknown ggml type " + std::to_string(t.type) +
                    " for tensor " + t.name).c_str());
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
     uint64_t n = 1;
-    for (auto d : t.dims) n *= d;
-    uint64_t blocks = (n + lay->block_size - 1) / lay->block_size;
+    for (auto d : t.dims) {
+        if (d == 0) return 0;
+        F8_CHECK(n <= kMaxU64 / d, "gguf: tensor dim overflow in " + t.name);
+        n *= d;
+    }
+    F8_CHECK(n <= kMaxU64 - (lay->block_size - 1u), "gguf: tensor block overflow in " + t.name);
+    uint64_t blocks = (n + lay->block_size - 1u) / lay->block_size;
+    F8_CHECK(blocks <= kMaxU64 / lay->type_size, "gguf: tensor byte-size overflow in " + t.name);
     return blocks * lay->type_size;
 }
 
@@ -165,6 +173,7 @@ void GgufFile::parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_exist
             v.type = GGUF_ARRAY;
             if (elem_type == GGUF_STRING) {
                 std::vector<std::string> sv;
+                F8_CHECK(n <= c.remaining() / 8u, "gguf: string array count overruns file");
                 if (load_kvs) sv.reserve(size_t(n));
                 for (uint64_t j = 0; j < n; j++) {
                     std::string s = c.str();
@@ -172,6 +181,7 @@ void GgufFile::parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_exist
                 }
                 if (load_kvs) v.v = std::move(sv);
             } else {
+                F8_CHECK(n <= c.remaining(), "gguf: array count overruns file");
                 if (load_kvs) v.arr.reserve(size_t(n));
                 for (uint64_t j = 0; j < n; j++) {
                     auto elem = read_value(static_cast<GgufType>(elem_type));
@@ -197,6 +207,7 @@ void GgufFile::parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_exist
         }
     }
 
+    F8_CHECK(n_tensors <= c.remaining() / 24u, "gguf: tensor count overruns file");
     std::vector<TensorInfo> shard_tensors;
     shard_tensors.reserve(size_t(n_tensors));
     for (uint64_t i = 0; i < n_tensors; i++) {
@@ -214,16 +225,16 @@ void GgufFile::parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_exist
     }
 
     uint64_t cur = uint64_t(c.p - mf.data());
-    uint64_t base = (cur + shard_align - 1) / shard_align * shard_align;
+    F8_CHECK(cur <= std::numeric_limits<uint64_t>::max() - (shard_align - 1u), "gguf: alignment overflow");
+    uint64_t base = (cur + shard_align - 1u) / shard_align * shard_align;
+    F8_CHECK(base <= mf.size(), "gguf: header overruns file");
     data_bases_[shard_idx] = base;
 
-    uint64_t max_end = 0;
+    const uint64_t data_avail = mf.size() - base;
     for (const auto& t : shard_tensors) {
-        F8_CHECK(t.offset + t.size <= mf.size() - base,
+        F8_CHECK(t.offset <= data_avail && t.size <= data_avail - t.offset,
                  "gguf: tensor " + t.name + " overruns file");
-        max_end = std::max(max_end, t.offset + t.size);
     }
-    F8_CHECK(base + max_end <= mf.size(), "gguf: data section overruns file");
 
     if (!replace_existing) {
         tensors_.reserve(tensors_.size() + shard_tensors.size());
@@ -241,6 +252,63 @@ void GgufFile::parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_exist
             if (!replaced) tensors_.push_back(std::move(t));
         }
     }
+}
+
+std::string probe_gguf_arch(const std::string& path) {
+    MappedFile mf(path);
+    F8_CHECK(mf.size() >= 24, "gguf: file too small");
+    const uint8_t* p = mf.data();
+    const uint8_t* end = mf.data() + mf.size();
+    F8_CHECK(memcmp(p, "GGUF", 4) == 0, "gguf: bad magic");
+    uint32_t version = *reinterpret_cast<const uint32_t*>(p + 4);
+    F8_CHECK(version >= 2 && version <= 3, "gguf: unsupported version");
+    auto rem = [&]() -> size_t { return size_t(end - p); };
+    auto u32 = [&]() -> uint32_t { F8_CHECK(rem() >= 4u, "gguf: EOF"); uint32_t x; memcpy(&x, p, 4); p += 4; return x; };
+    auto u64 = [&]() -> uint64_t { F8_CHECK(rem() >= 8u, "gguf: EOF"); uint64_t x; memcpy(&x, p, 8); p += 8; return x; };
+    auto skip = [&](uint64_t n) { F8_CHECK(n <= rem(), "gguf: EOF"); p += size_t(n); };
+    auto str = [&]() -> std::string {
+        uint64_t n = u64();
+        F8_CHECK(n <= rem(), "gguf: string overruns file");
+        std::string s(reinterpret_cast<const char*>(p), size_t(n));
+        p += size_t(n);
+        return s;
+    };
+    auto elem_size = [](uint32_t t) -> uint64_t {
+        switch (t) {
+            case GGUF_UINT8: case GGUF_INT8: case GGUF_BOOL: return 1;
+            case GGUF_UINT16: case GGUF_INT16: return 2;
+            case GGUF_UINT32: case GGUF_INT32: case GGUF_FLOAT32: return 4;
+            case GGUF_UINT64: case GGUF_INT64: case GGUF_FLOAT64: return 8;
+            default: return 0;
+        }
+    };
+    p += 8;
+    (void)u64();  // n_tensors
+    uint64_t n_kv = u64();
+    for (uint64_t i = 0; i < n_kv; i++) {
+        std::string key = str();
+        uint32_t vt = u32();
+        if (vt == GGUF_STRING) {
+            std::string val = str();
+            if (key == "general.architecture") return val;
+        } else if (vt == GGUF_ARRAY) {
+            uint32_t et = u32();
+            uint64_t n = u64();
+            if (et == GGUF_STRING) {
+                F8_CHECK(n <= rem() / 8u, "gguf: array overruns file");
+                for (uint64_t j = 0; j < n; j++) skip(u64());
+            } else {
+                uint64_t es = elem_size(et);
+                F8_CHECK(es > 0 && n <= rem() / es, "gguf: array overruns file");
+                skip(n * es);
+            }
+        } else {
+            uint64_t es = elem_size(vt);
+            F8_CHECK(es > 0, "gguf: unexpected value type");
+            skip(es);
+        }
+    }
+    return "";
 }
 
 const TensorInfo* GgufFile::find_tensor(const std::string& name) const {

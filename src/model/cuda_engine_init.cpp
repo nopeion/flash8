@@ -30,7 +30,7 @@ Qwen4CudaEngine::Impl::~Impl() {
     }
     if (stream) cudaStreamSynchronize(stream);
     if (copy_stream) cudaStreamSynchronize(copy_stream);
-    for (int bi = 0; bi < 2; bi++) {
+    for (uint32_t bi = 0; bi < kOffloadBufs; bi++) {
         if (offload_copy_ev[bi]) cudaEventDestroy(offload_copy_ev[bi]);
         if (offload_comp_ev[bi]) cudaEventDestroy(offload_comp_ev[bi]);
     }
@@ -49,8 +49,10 @@ Qwen4CudaEngine::Impl::~Impl() {
     if (qsa_copy_ev) cudaEventDestroy(qsa_copy_ev);
     if (emb_ev) cudaEventDestroy(emb_ev);
     if (ple_ev) cudaEventDestroy(ple_ev);
-    if (ev_pcie_miss) cudaEventDestroy(ev_pcie_miss);
-    if (ev_pcie_miss_done) cudaEventDestroy(ev_pcie_miss_done);
+    for (uint32_t bi = 0; bi < kPcieMissBufs; bi++) {
+        if (ev_pcie_miss[bi]) cudaEventDestroy(ev_pcie_miss[bi]);
+        if (ev_pcie_miss_done[bi]) cudaEventDestroy(ev_pcie_miss_done[bi]);
+    }
     if (copy_stream) cudaStreamDestroy(copy_stream);
     if (stream) cudaStreamDestroy(stream);
     for (void* p : all_d_allocs) cudaFree(p);
@@ -263,6 +265,57 @@ void Qwen4CudaEngine::Impl::reset_kv_cache_tags() {
 }
 
 
+void Qwen4CudaEngine::Impl::pack_experts_to_pinned(
+    uint8_t* dst_base, const uint32_t* eids, uint32_t n_exps,
+    const Qwen4BlockWeights& b, const DeviceBlock& db) {
+    if (n_exps == 0u) return;
+    const auto* g_base = static_cast<const uint8_t*>(b.ffn_gate_exps.data);
+    const auto* u_base = static_cast<const uint8_t*>(b.ffn_up_exps.data);
+    const auto* d_base = static_cast<const uint8_t*>(b.ffn_down_exps.data);
+    const size_t gb = db.exp_gate_bytes;
+    const size_t ub = db.exp_up_bytes;
+    const size_t dnb = db.exp_down_bytes;
+    const size_t tb = db.exp_total_bytes;
+    // 6 slices per expert (2 halves each of gate/up/down) guarantees >= 6 tasks even for
+    // n_exps == 1..3 so ThreadPool::parallel_range engages multi-core DDR5 bandwidth!
+    const uint32_t n_slices = n_exps * 6u;
+    auto run_slice = [&](uint32_t s0, uint32_t s1) {
+        for (uint32_t sl = s0; sl < s1; sl++) {
+            const uint32_t ei = sl / 6u;
+            const uint32_t sub = sl % 6u;
+            const uint32_t eid = eids[ei];
+            uint8_t* exp_dst = dst_base + size_t(ei) * tb;
+            const uint8_t* src = nullptr;
+            uint8_t* dst = nullptr;
+            size_t len = 0;
+            const uint32_t mat = sub >> 1;
+            const bool hi = (sub & 1u) != 0u;
+            if (mat == 0u) {
+                src = g_base + size_t(eid) * gb;
+                dst = exp_dst;
+                len = gb;
+            } else if (mat == 1u) {
+                src = u_base + size_t(eid) * ub;
+                dst = exp_dst + gb;
+                len = ub;
+            } else {
+                src = d_base + size_t(eid) * dnb;
+                dst = exp_dst + gb + ub;
+                len = dnb;
+            }
+            const size_t half = len >> 1;
+            if (!hi) {
+                if (half > 0u) std::memcpy(dst, src, half);
+            } else {
+                const size_t rem = len - half;
+                if (rem > 0u) std::memcpy(dst + half, src + half, rem);
+            }
+        }
+    };
+    pool.parallel_range(n_slices, run_slice);
+}
+
+
 void Qwen4CudaEngine::Impl::defer_promote_expert(uint32_t il, uint32_t eid, uint32_t slot, bool is_mtp) {
     auto& mc = is_mtp ? mtp_moe_cache : moe_cache[il];
     int32_t old_exp = mc.slot_to_expert[slot];
@@ -325,10 +378,31 @@ void Qwen4CudaEngine::Impl::offload_worker_loop() {
             const auto* u_base = static_cast<const uint8_t*>(b.ffn_up_exps.data);
             const auto* d_base = static_cast<const uint8_t*>(b.ffn_down_exps.data);
 
-            for (uint32_t c0 = 0, chunk_idx = 0; c0 < job.n_eids; c0 += kOffloadExps, chunk_idx++) {
-                const uint32_t bi = chunk_idx & 1u;
+            auto align16 = [](size_t n) -> size_t { return (n + 15u) & ~size_t(15u); };
+            for (uint32_t c0 = 0; c0 < job.n_eids; c0 += kOffloadExps) {
+                const uint32_t bi = offload_ring_idx_++ % kOffloadBufs;
                 const uint32_t n_ce = std::min<uint32_t>(kOffloadExps, job.n_eids - c0);
-                CUDA_OK(cudaEventSynchronize(offload_comp_ev[bi]));
+                // Only wait for previous H2D read of host staging buffer (never stall CPU on GPU kernel!)
+                CUDA_OK(cudaEventSynchronize(offload_copy_ev[bi]));
+
+                uint32_t total_tk = 0u;
+                uint32_t total_tiles = 0u;
+                for (uint32_t s = 0; s < n_ce; s++) {
+                    const uint32_t cnt = job.eid_cnt[c0 + s];
+                    total_tk += cnt;
+                    total_tiles += (cnt + cu::kMoeWmmaTileM - 1u) / cu::kMoeWmmaTileM;
+                }
+                const size_t off_slot = 0u;
+                const size_t off_tiles = align16(off_slot + size_t(n_ce) * sizeof(size_t));
+                const size_t off_toks = align16(off_tiles + size_t(total_tiles) * sizeof(cu::MoeWmmaTile));
+                const size_t off_w = align16(off_toks + size_t(total_tk) * sizeof(uint32_t));
+                const size_t meta_bytes = off_w + size_t(total_tk) * sizeof(float);
+
+                uint8_t* hm = h_off_meta[bi];
+                auto* h_slot = reinterpret_cast<size_t*>(hm + off_slot);
+                auto* h_tiles = reinterpret_cast<cu::MoeWmmaTile*>(hm + off_tiles);
+                auto* h_toks = reinterpret_cast<uint32_t*>(hm + off_toks);
+                auto* h_w = reinterpret_cast<float*>(hm + off_w);
 
                 uint32_t n_tk = 0;
                 uint32_t n_tiles = 0;
@@ -342,42 +416,37 @@ void Qwen4CudaEngine::Impl::offload_worker_loop() {
                     std::memcpy(dst + job.gate_bytes, u_base + size_t(eid) * job.up_bytes, job.up_bytes);
                     std::memcpy(dst + job.gate_bytes + job.up_bytes, d_base + size_t(eid) * job.down_bytes, job.down_bytes);
 
-                    h_off_slot_off[bi][s] = size_t(s) * job.total_bytes;
+                    h_slot[s] = size_t(s) * job.total_bytes;
                     const uint32_t tk_start = n_tk;
                     for (uint32_t j = 0; j < cnt; j++) {
-                        h_off_toks[bi][n_tk] = job.toks[off + j];
-                        h_off_w[bi][n_tk] = job.ws[off + j];
+                        h_toks[n_tk] = job.toks[off + j];
+                        h_w[n_tk] = job.ws[off + j];
                         n_tk++;
                     }
                     for (uint32_t j = 0; j < cnt; j += cu::kMoeWmmaTileM) {
-                        h_off_tiles[bi][n_tiles++] = cu::MoeWmmaTile{
+                        h_tiles[n_tiles++] = cu::MoeWmmaTile{
                             s, tk_start + j, std::min<uint32_t>(cu::kMoeWmmaTileM, cnt - j)};
                     }
                 }
 
+                // GPU-side ordering: copy_stream waits for prior kernel on d_offload_buf[bi]
+                CUDA_OK(cudaStreamWaitEvent(copy_stream, offload_comp_ev[bi], 0));
                 CUDA_OK(cudaMemcpyAsync(d_offload_buf[bi], h_offload_buf[bi],
                                         size_t(n_ce) * job.total_bytes,
                                         cudaMemcpyHostToDevice, copy_stream));
-                CUDA_OK(cudaMemcpyAsync(d_off_slot_off[bi], h_off_slot_off[bi],
-                                        size_t(n_ce) * sizeof(size_t),
-                                        cudaMemcpyHostToDevice, copy_stream));
-                CUDA_OK(cudaMemcpyAsync(d_off_tiles[bi], h_off_tiles[bi],
-                                        size_t(n_tiles) * sizeof(cu::MoeWmmaTile),
-                                        cudaMemcpyHostToDevice, copy_stream));
-                CUDA_OK(cudaMemcpyAsync(d_off_toks[bi], h_off_toks[bi],
-                                        size_t(n_tk) * sizeof(uint32_t),
-                                        cudaMemcpyHostToDevice, copy_stream));
-                CUDA_OK(cudaMemcpyAsync(d_off_w[bi], h_off_w[bi],
-                                        size_t(n_tk) * sizeof(float),
+                CUDA_OK(cudaMemcpyAsync(d_off_meta[bi], hm, meta_bytes,
                                         cudaMemcpyHostToDevice, copy_stream));
                 CUDA_OK(cudaEventRecord(offload_copy_ev[bi], copy_stream));
                 (void)cudaStreamQuery(copy_stream);
 
+                uint8_t* dm = d_off_meta[bi];
                 CUDA_OK(cudaStreamWaitEvent(stream, offload_copy_ev[bi], 0));
                 cu::launch_moe_gpu_wmma_grouped(
-                    d_offload_buf[bi], d_off_slot_off[bi],
-                    d_off_tiles[bi], n_tiles,
-                    d_off_toks[bi], d_off_w[bi],
+                    d_offload_buf[bi],
+                    reinterpret_cast<const size_t*>(dm + off_slot),
+                    reinterpret_cast<const cu::MoeWmmaTile*>(dm + off_tiles), n_tiles,
+                    reinterpret_cast<const uint32_t*>(dm + off_toks),
+                    reinterpret_cast<const float*>(dm + off_w),
                     job.gate_type, job.gate_bytes,
                     job.up_type, job.up_bytes,
                     job.down_type,
@@ -435,8 +504,11 @@ void Qwen4CudaEngine::Impl::upload_expert_to_slot(uint32_t il, uint32_t expert_i
         std::memcpy(buf, src_g, db.exp_gate_bytes);
         std::memcpy(buf + db.exp_gate_bytes, src_u, db.exp_up_bytes);
         std::memcpy(buf + db.exp_gate_bytes + db.exp_up_bytes, src_d, db.exp_down_bytes);
-        CUDA_OK(cudaMemcpyAsync(dst, buf, db.exp_total_bytes, cudaMemcpyHostToDevice, stream));
-        CUDA_OK(cudaEventRecord(promote_ev[ridx], stream));
+        CUDA_OK(cudaMemcpyAsync(dst, buf, db.exp_total_bytes, cudaMemcpyHostToDevice, copy_stream));
+        CUDA_OK(cudaEventRecord(promote_ev[ridx], copy_stream));
+        CUDA_OK(cudaEventRecord(layer_prom_ev[il], copy_stream));
+        layer_prom_pending[il] = true;
+        (void)cudaStreamQuery(copy_stream);
     } else {
         CUDA_OK(cudaMemcpy(dst, src_g, db.exp_gate_bytes, cudaMemcpyHostToDevice));
         CUDA_OK(cudaMemcpy(dst + db.exp_gate_bytes, src_u, db.exp_up_bytes, cudaMemcpyHostToDevice));
@@ -822,31 +894,28 @@ void Qwen4CudaEngine::Impl::init_all() {
         h_promote_ring[i] = static_cast<uint8_t*>(h_alloc_pinned(h_promote_cap));
     }
 
-    // Grouped WMMA GPU MoE metadata buffers (VRAM hits, B >= 16)
-    d_wmma_slot_off = static_cast<size_t*>(d_alloc(256u * sizeof(size_t)));
-    h_wmma_slot_off = static_cast<size_t*>(h_alloc_pinned(256u * sizeof(size_t)));
-    d_wmma_tiles = static_cast<cu::MoeWmmaTile*>(d_alloc(1024u * sizeof(cu::MoeWmmaTile)));
-    h_wmma_tiles = static_cast<cu::MoeWmmaTile*>(h_alloc_pinned(1024u * sizeof(cu::MoeWmmaTile)));
-    d_wmma_toks = static_cast<uint32_t*>(d_alloc(MB * 8u * sizeof(uint32_t)));
-    h_wmma_toks = static_cast<uint32_t*>(h_alloc_pinned(MB * 8u * sizeof(uint32_t)));
-    d_wmma_w = static_cast<float*>(d_alloc(MB * 8u * sizeof(float)));
-    h_wmma_w = static_cast<float*>(h_alloc_pinned(MB * 8u * sizeof(float)));
+    // Grouped WMMA GPU MoE metadata single coalesced H2D blob (VRAM hits, B >= 16)
+    auto align16 = [](size_t n) -> size_t { return (n + 15u) & ~size_t(15u); };
+    wmma_meta_cap = align16(256u * sizeof(size_t)) +
+                    align16(1024u * sizeof(cu::MoeWmmaTile)) +
+                    align16(MB * 8u * sizeof(uint32_t)) +
+                    align16(MB * 8u * sizeof(float));
+    d_wmma_meta = static_cast<uint8_t*>(d_alloc(wmma_meta_cap));
+    h_wmma_meta = static_cast<uint8_t*>(h_alloc_pinned(wmma_meta_cap));
     hit_slot_buf.resize(MB * kMaxActiveExperts);
 
-    // Double-buffered PCIe heavy-cold-expert WMMA offload ring (prefill B >= 64)
+    // Triple-buffered PCIe heavy-cold-expert WMMA offload ring (prefill B >= 64)
     if (prefill_offload_min > 0u && max_exp_bytes > 0u) {
         const size_t off_buf_bytes = size_t(kOffloadExps) * max_exp_bytes;
-        for (int bi = 0; bi < 2; bi++) {
+        off_meta_cap = align16(size_t(kOffloadExps) * sizeof(size_t)) +
+                       align16(size_t(kOffloadMaxTiles) * sizeof(cu::MoeWmmaTile)) +
+                       align16(MB * size_t(kOffloadExps) * sizeof(uint32_t)) +
+                       align16(MB * size_t(kOffloadExps) * sizeof(float));
+        for (uint32_t bi = 0; bi < kOffloadBufs; bi++) {
             d_offload_buf[bi] = static_cast<uint8_t*>(d_alloc(off_buf_bytes));
             h_offload_buf[bi] = static_cast<uint8_t*>(h_alloc_pinned(off_buf_bytes));
-            d_off_slot_off[bi] = static_cast<size_t*>(d_alloc(size_t(kOffloadExps) * sizeof(size_t)));
-            h_off_slot_off[bi] = static_cast<size_t*>(h_alloc_pinned(size_t(kOffloadExps) * sizeof(size_t)));
-            d_off_tiles[bi] = static_cast<cu::MoeWmmaTile*>(d_alloc(512u * sizeof(cu::MoeWmmaTile)));
-            h_off_tiles[bi] = static_cast<cu::MoeWmmaTile*>(h_alloc_pinned(512u * sizeof(cu::MoeWmmaTile)));
-            d_off_toks[bi] = static_cast<uint32_t*>(d_alloc(MB * size_t(kOffloadExps) * sizeof(uint32_t)));
-            h_off_toks[bi] = static_cast<uint32_t*>(h_alloc_pinned(MB * size_t(kOffloadExps) * sizeof(uint32_t)));
-            d_off_w[bi] = static_cast<float*>(d_alloc(MB * size_t(kOffloadExps) * sizeof(float)));
-            h_off_w[bi] = static_cast<float*>(h_alloc_pinned(MB * size_t(kOffloadExps) * sizeof(float)));
+            d_off_meta[bi] = static_cast<uint8_t*>(d_alloc(off_meta_cap));
+            h_off_meta[bi] = static_cast<uint8_t*>(h_alloc_pinned(off_meta_cap));
             CUDA_OK(cudaEventCreateWithFlags(&offload_copy_ev[bi], cudaEventDisableTiming));
             CUDA_OK(cudaEventCreateWithFlags(&offload_comp_ev[bi], cudaEventDisableTiming));
         }
@@ -856,7 +925,6 @@ void Qwen4CudaEngine::Impl::init_all() {
         offload_toks_buf.reserve(MB * kMaxActiveExperts);
         offload_w_buf.reserve(MB * kMaxActiveExperts);
         cpu_light_tasks_buf.reserve(MB * kMaxActiveExperts);
-        offload_worker_ = std::thread([this] { offload_worker_loop(); });
     }
 
     cpu_moe_act.resize(size_t(cfg.moe.n_active) * cfg.moe.expert_ff);
@@ -936,17 +1004,20 @@ void Qwen4CudaEngine::Impl::init_all() {
         all_trunk_exp_bytes += size_t(cfg.moe.n_experts) * d_blocks[il].exp_total_bytes;
     }
 
-    // Reserve compact CPU + PCIe miss split pool ONLY on hybrid GPUs (zero cost on >= 20 GB full-VRAM GPUs).
+    // Reserve compact double-buffered CPU + PCIe miss split pool ONLY on hybrid GPUs (zero cost on >= 20 GB full-VRAM GPUs).
     if (all_trunk_exp_bytes > budget_b && std::getenv("F8_NO_PCIE_SPLIT") == nullptr && max_exp_bytes > 0u) {
-        const size_t miss_pool_bytes = size_t(kPcieMissSlots) * max_exp_bytes;
-        if (budget_b > miss_pool_bytes + (512ull << 20)) {
-            d_pcie_miss_pool = static_cast<uint8_t*>(d_alloc(miss_pool_bytes));
-            h_pcie_miss_stage = static_cast<uint8_t*>(h_alloc_pinned(miss_pool_bytes));
-            CUDA_OK(cudaEventCreateWithFlags(&ev_pcie_miss, cudaEventDisableTiming));
-            CUDA_OK(cudaEventCreateWithFlags(&ev_pcie_miss_done, cudaEventDisableTiming));
+        const size_t one_pool_bytes = size_t(kPcieMissSlots) * max_exp_bytes;
+        const size_t total_pool_bytes = size_t(kPcieMissBufs) * one_pool_bytes;
+        if (budget_b > total_pool_bytes + (512ull << 20)) {
+            for (uint32_t bi = 0; bi < kPcieMissBufs; bi++) {
+                d_pcie_miss_pool[bi] = static_cast<uint8_t*>(d_alloc(one_pool_bytes));
+                h_pcie_miss_stage[bi] = static_cast<uint8_t*>(h_alloc_pinned(one_pool_bytes));
+                CUDA_OK(cudaEventCreateWithFlags(&ev_pcie_miss[bi], cudaEventDisableTiming));
+                CUDA_OK(cudaEventCreateWithFlags(&ev_pcie_miss_done[bi], cudaEventDisableTiming));
+            }
             max_pcie_exp_bytes = max_exp_bytes;
             use_pcie_split = true;
-            budget_b -= miss_pool_bytes;
+            budget_b -= total_pool_bytes;
         }
     }
 
@@ -1257,6 +1328,9 @@ void Qwen4CudaEngine::Impl::init_all() {
     }
 
     reset_state();
+    if (d_offload_buf[0] != nullptr) {
+        offload_worker_ = std::thread([this] { offload_worker_loop(); });
+    }
 }
 
 
@@ -1268,8 +1342,11 @@ void Qwen4CudaEngine::Impl::reset_state() {
     kv_direct_mirrored = false;
     mtp_kv_count = 0;
     emb_copy_pending = false;
-    pcie_miss_pending = false;
-    pcie_miss_done_pending = false;
+    for (uint32_t bi = 0; bi < kPcieMissBufs; bi++) {
+        pcie_miss_pending[bi] = false;
+        pcie_miss_done_pending[bi] = false;
+    }
+    pcie_miss_buf_idx = 0u;
     ple_copy_pending = false;
     token_history.clear();
     reset_shortlist_extras();
@@ -1308,6 +1385,30 @@ void Qwen4CudaEngine::Impl::mirror_direct_kv_to_ram() {
     }
     reset_kv_cache_tags();
     kv_direct_mirrored = true;
+}
+
+
+void Qwen4CudaEngine::Impl::restore_direct_kv_from_ram(uint32_t n_toks) {
+    const uint32_t n_copy = std::min(n_toks, gpu_kv_cap);
+    CUDA_OK(cudaStreamSynchronize(stream));
+    if (n_copy > 0u) {
+        const size_t bytes = size_t(n_copy) * kv_row_bytes;
+        for (uint32_t sp = 0; sp < n_sparse; sp++) {
+            if (ram_k_is_vram[sp][0]) {
+                CUDA_OK(cudaMemcpy(d_k_direct_q8[sp], ram_k_dev_pages[sp][0], bytes,
+                                   cudaMemcpyDeviceToDevice));
+                CUDA_OK(cudaMemcpy(d_v_direct_q8[sp], ram_v_dev_pages[sp][0], bytes,
+                                   cudaMemcpyDeviceToDevice));
+            } else if (ram_k_host_pages[sp][0] && ram_v_host_pages[sp][0]) {
+                CUDA_OK(cudaMemcpy(d_k_direct_q8[sp], ram_k_host_pages[sp][0], bytes,
+                                   cudaMemcpyHostToDevice));
+                CUDA_OK(cudaMemcpy(d_v_direct_q8[sp], ram_v_host_pages[sp][0], bytes,
+                                   cudaMemcpyHostToDevice));
+            }
+        }
+    }
+    reset_kv_cache_tags();
+    kv_direct_mirrored = false;
 }
 
 

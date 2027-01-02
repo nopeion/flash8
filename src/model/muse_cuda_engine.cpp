@@ -263,6 +263,7 @@ struct MuseGlimmerCudaEngine::Impl {
     // Optional DFlash-2 weights & state
     bool has_dflash = false;
     bool dflash_desynced = false;
+    uint32_t dflash_resync_tokens = 0u;
     uint32_t dflash_ring_cap = 0;
     uint32_t dflash_kv_dim = 0;
     uint32_t dflash_q_dim = 0;
@@ -297,8 +298,10 @@ struct MuseGlimmerCudaEngine::Impl {
     float* d_df_sel_gate = nullptr;
     int32_t* d_df_cand_ids = nullptr;
     float* d_df_scores = nullptr;
-    int32_t* h_df_cand_ids = nullptr;
-    float* h_df_scores = nullptr;
+    uint32_t* d_df_meta_dev = nullptr;   // [2]: {block_pos0, uint32_t(anchor_tok)}
+    uint32_t* h_df_meta_pin = nullptr;
+    int32_t* d_df_draft_out = nullptr;   // [kMaxSpecBlock + 1]: {count, tok_0..}
+    int32_t* h_df_draft_out = nullptr;
 
     // Shared activation scratch buffers (sized for max of target/dflash dims)
     float* d_x = nullptr;
@@ -329,8 +332,9 @@ struct MuseGlimmerCudaEngine::Impl {
     // Reusable host logits buffer for full-logit speculative verify
     std::vector<float> logits_host_buf;
 
-    // CUDA graph cache keyed by (B, GraphMode) for 1 <= B <= kMaxSpecBlock
+    // CUDA graph caches: target keyed by (B, GraphMode), DFlash keyed by n_draft
     cudaGraphExec_t graph_execs[kMaxSpecBlock + 1u][kNumGraphModes] = {};
+    cudaGraphExec_t dflash_graph_execs[kMaxSpecBlock + 1u] = {};
 
     // Sequence state & metrics
     uint32_t pos_ = 0;
@@ -362,6 +366,10 @@ struct MuseGlimmerCudaEngine::Impl {
                     (void)cudaGraphExecDestroy(graph_execs[b][mode]);
                     graph_execs[b][mode] = nullptr;
                 }
+            }
+            if (dflash_graph_execs[b]) {
+                (void)cudaGraphExecDestroy(dflash_graph_execs[b]);
+                dflash_graph_execs[b] = nullptr;
             }
         }
         if (emb_ev) {
@@ -804,10 +812,14 @@ struct MuseGlimmerCudaEngine::Impl {
                 cand_count * sizeof(int32_t), "dflash.cand_ids"));
             d_df_scores = static_cast<float*>(alloc_vram(
                 score_count * sizeof(float), "dflash.scores"));
-            h_df_cand_ids = static_cast<int32_t*>(alloc_pinned(
-                cand_count * sizeof(int32_t), "dflash.h_cand_ids"));
-            h_df_scores = static_cast<float*>(alloc_pinned(
-                score_count * sizeof(float), "dflash.h_scores"));
+            d_df_meta_dev = static_cast<uint32_t*>(alloc_vram(
+                2u * sizeof(uint32_t), "dflash.d_meta"));
+            h_df_meta_pin = static_cast<uint32_t*>(alloc_pinned(
+                2u * sizeof(uint32_t), "dflash.h_meta"));
+            d_df_draft_out = static_cast<int32_t*>(alloc_vram(
+                (kMaxSpecBlock + 1u) * sizeof(int32_t), "dflash.d_draft_out"));
+            h_df_draft_out = static_cast<int32_t*>(alloc_pinned(
+                (kMaxSpecBlock + 1u) * sizeof(int32_t), "dflash.h_draft_out"));
         }
 
         // 5. Query free VRAM after weights, KV caches, DFlash, and kernel scratch.
@@ -997,10 +1009,17 @@ struct MuseGlimmerCudaEngine::Impl {
             }
 
             cu::launch_rmsnorm(d_x, db.d_attn_norm, d_xn, hidden, B, mc.rms_eps, stream);
-            cu::launch_gemm_q(db.attn_q.type, db.attn_q.ptr, d_xn, d_q, q_dim, hidden, B, stream);
-            cu::launch_gemm_q(db.attn_k.type, db.attn_k.ptr, d_xn, d_k, kv_dim, hidden, B, stream);
-            cu::launch_gemm_q(db.attn_v.type, db.attn_v.ptr, d_xn, d_v, kv_dim, hidden, B, stream);
-            cu::launch_gemm_q(db.attn_gate.type, db.attn_gate.ptr, d_xn, d_gate, q_dim, hidden, B, stream);
+            const uint32_t attn_q8_cnt =
+                uint32_t(cu::gemm_q_uses_q8_1(db.attn_q.type, hidden, B)) +
+                uint32_t(cu::gemm_q_uses_q8_1(db.attn_k.type, hidden, B)) +
+                uint32_t(cu::gemm_q_uses_q8_1(db.attn_v.type, hidden, B)) +
+                uint32_t(cu::gemm_q_uses_q8_1(db.attn_gate.type, hidden, B));
+            const bool attn_preq = (attn_q8_cnt >= 2u) &&
+                                   cu::launch_prepare_x_q8_1(d_xn, hidden, B, stream);
+            cu::launch_gemm_q_preq(db.attn_q.type, db.attn_q.ptr, d_xn, d_q, q_dim, hidden, B, stream, attn_preq);
+            cu::launch_gemm_q_preq(db.attn_k.type, db.attn_k.ptr, d_xn, d_k, kv_dim, hidden, B, stream, attn_preq);
+            cu::launch_gemm_q_preq(db.attn_v.type, db.attn_v.ptr, d_xn, d_v, kv_dim, hidden, B, stream, attn_preq);
+            cu::launch_gemm_q_preq(db.attn_gate.type, db.attn_gate.ptr, d_xn, d_gate, q_dim, hidden, B, stream, attn_preq);
 
             cu::launch_muse_qk_norm_rope_kv_store(
                 d_q, d_k, d_v, db.d_attn_q_norm, db.d_attn_k_norm,
@@ -1031,8 +1050,12 @@ struct MuseGlimmerCudaEngine::Impl {
             cu::launch_vec_add(d_x, d_proj, B * hidden, stream);
 
             cu::launch_rmsnorm(d_x, db.d_ffn_norm, d_xn, hidden, B, mc.rms_eps, stream);
-            cu::launch_gemm_q(db.ffn_gate.type, db.ffn_gate.ptr, d_xn, d_ff1, ff, hidden, B, stream);
-            cu::launch_gemm_q(db.ffn_up.type, db.ffn_up.ptr, d_xn, d_ff2, ff, hidden, B, stream);
+            const bool ffn_preq =
+                cu::gemm_q_uses_q8_1(db.ffn_gate.type, hidden, B) &&
+                cu::gemm_q_uses_q8_1(db.ffn_up.type, hidden, B) &&
+                cu::launch_prepare_x_q8_1(d_xn, hidden, B, stream);
+            cu::launch_gemm_q_preq(db.ffn_gate.type, db.ffn_gate.ptr, d_xn, d_ff1, ff, hidden, B, stream, ffn_preq);
+            cu::launch_gemm_q_preq(db.ffn_up.type, db.ffn_up.ptr, d_xn, d_ff2, ff, hidden, B, stream, ffn_preq);
             cu::launch_silu_mul(d_ff1, d_ff2, B * ff, stream);
             cu::launch_gemm_q(db.ffn_down.type, db.ffn_down.ptr, d_ff1, d_proj, hidden, ff, B, stream);
             cu::launch_rmsnorm(d_proj, db.d_ffn_post_norm, d_proj, hidden, B, mc.post_norm_eps, stream);
@@ -1063,6 +1086,17 @@ struct MuseGlimmerCudaEngine::Impl {
             sync_stream();
             cudaGraph_t graph = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            struct CaptureGuard {
+                cudaStream_t st;
+                bool active = true;
+                ~CaptureGuard() {
+                    if (active) {
+                        cudaGraph_t aborted = nullptr;
+                        (void)cudaStreamEndCapture(st, &aborted);
+                        if (aborted) (void)cudaGraphDestroy(aborted);
+                    }
+                }
+            } guard{stream, true};
             run_target_forward(B, 0u, d_pos_dev, true, false,
                                has_dflash, token_embd_on_gpu);
             if (mode == kGraphDecodeGreedy || mode == kGraphVerifyGreedy) {
@@ -1080,8 +1114,14 @@ struct MuseGlimmerCudaEngine::Impl {
                                            size_t(B) * kTopkWidth * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, stream));
             }
+            guard.active = false;
             CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-            CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            try {
+                CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            } catch (...) {
+                if (graph) (void)cudaGraphDestroy(graph);
+                throw;
+            }
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
 
@@ -1100,17 +1140,37 @@ struct MuseGlimmerCudaEngine::Impl {
         cu::launch_rmsnorm(d_df_enc_g, d_df_enc_output_norm, d_df_enc_g,
                            hidden, n_toks, dc.rms_eps, stream);
 
+        bool enc_preq = false;
+        if (dc.n_layers > 0u) {
+            uint32_t enc_q8_cnt = 0u;
+            for (uint32_t il = 0; il < dc.n_layers; il++) {
+                enc_q8_cnt += uint32_t(cu::gemm_q_uses_q8_1(df_blocks[il].attn_k.type, hidden, n_toks));
+                enc_q8_cnt += uint32_t(cu::gemm_q_uses_q8_1(df_blocks[il].attn_v.type, hidden, n_toks));
+            }
+            if (enc_q8_cnt >= 2u) {
+                enc_preq = cu::launch_prepare_x_q8_1(d_df_enc_g, hidden, n_toks, stream);
+            }
+        }
         for (uint32_t il = 0; il < dc.n_layers; il++) {
             const DFlashDevBlock& db = df_blocks[il];
-            cu::launch_gemm_q(db.attn_k.type, db.attn_k.ptr, d_df_enc_g, d_df_enc_k,
-                              dflash_kv_dim, hidden, n_toks, stream);
-            cu::launch_gemm_q(db.attn_v.type, db.attn_v.ptr, d_df_enc_g, d_df_enc_v,
-                              dflash_kv_dim, hidden, n_toks, stream);
+            cu::launch_gemm_q_preq(db.attn_k.type, db.attn_k.ptr, d_df_enc_g, d_df_enc_k,
+                                   dflash_kv_dim, hidden, n_toks, stream, enc_preq);
+            cu::launch_gemm_q_preq(db.attn_v.type, db.attn_v.ptr, d_df_enc_g, d_df_enc_v,
+                                   dflash_kv_dim, hidden, n_toks, stream, enc_preq);
             cu::launch_dflash_inject_kv(
                 d_df_enc_k, d_df_enc_v, db.d_attn_k_norm,
                 db.d_k_ring_f16, db.d_v_ring_f16, d_dflash_ring_pos,
                 n_toks, start_pos, dc.n_kv_heads, dc.head_dim,
                 dflash_ring_cap, dc.rope_theta, dc.rms_eps, stream);
+        }
+    }
+
+    void note_dflash_injected(uint32_t n_toks) {
+        if (!has_dflash || !dflash_desynced || n_toks == 0u) return;
+        dflash_resync_tokens += n_toks;
+        if (dflash_resync_tokens >= dflash->cfg.sliding_window) {
+            dflash_desynced = false;
+            dflash_resync_tokens = 0u;
         }
     }
 
@@ -1135,110 +1195,169 @@ struct MuseGlimmerCudaEngine::Impl {
         const void* d_emb = use_df_embd ? d_df_token_embd : d_token_embd;
         const bool emb_gpu = use_df_embd ? df_token_embd_on_gpu : token_embd_on_gpu;
 
-        // DFlash does not apply weightless RMSNorm to embeddings.
-        stage_embeddings(in_toks, B, emb_qt, emb_rb, d_emb, emb_gpu, dc.hidden);
+        wait_emb_staging();
+        h_df_meta_pin[0] = block_pos0;
+        h_df_meta_pin[1] = uint32_t(anchor_tok);
+        CUDA_CHECK(cudaMemcpyAsync(d_df_meta_dev, h_df_meta_pin,
+                                   2u * sizeof(uint32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        if (emb_gpu) {
+            std::memcpy(h_tok_ids_pin, in_toks, size_t(B) * sizeof(int32_t));
+            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_dev, h_tok_ids_pin,
+                                       size_t(B) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+        } else {
+            const auto* base = static_cast<const uint8_t*>(emb_qt.data);
+            for (uint32_t t = 0; t < B; t++) {
+                const int32_t tid = in_toks[t];
+                F8_CHECK(tid >= 0 && uint64_t(tid) < dc.vocab,
+                         "dflash_draft: token_id out of vocab range");
+                dequant_row(emb_qt.type, base + size_t(tid) * emb_rb,
+                            h_emb_buf + size_t(t) * dc.hidden, dc.hidden);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_x, h_emb_buf,
+                                       size_t(B) * dc.hidden * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        CUDA_CHECK(cudaEventRecord(emb_ev, stream));
+        emb_pending = true;
 
-        const uint32_t hidden = dc.hidden;
-        const uint32_t ff = dc.ff;
-        const uint32_t vocab = dc.vocab;
+        cudaGraphExec_t& exec = dflash_graph_execs[n_draft];
+        if (exec == nullptr) {
+            sync_stream();
+            cudaGraph_t graph = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            struct CaptureGuard {
+                cudaStream_t st;
+                bool active = true;
+                ~CaptureGuard() {
+                    if (active) {
+                        cudaGraph_t aborted = nullptr;
+                        (void)cudaStreamEndCapture(st, &aborted);
+                        if (aborted) (void)cudaGraphDestroy(aborted);
+                    }
+                }
+            } guard{stream, true};
 
-        for (uint32_t il = 0; il < dc.n_layers; il++) {
-            const DFlashDevBlock& db = df_blocks[il];
+            const uint32_t hidden = dc.hidden;
+            const uint32_t ff = dc.ff;
+            const uint32_t vocab = dc.vocab;
+            const uint32_t* d_pos_ptr = d_df_meta_dev;
+            const int32_t* d_anchor_ptr = reinterpret_cast<const int32_t*>(d_df_meta_dev + 1u);
 
-            cu::launch_rmsnorm(d_x, db.d_attn_norm, d_xn, hidden, B, dc.rms_eps, stream);
-            cu::launch_gemm_q(db.attn_conv_proj.type, db.attn_conv_proj.ptr,
-                              d_xn, d_df_dyn, dflash_conv_proj_dim, hidden, B, stream);
-            cu::launch_dflash2_conv(d_xn, d_df_dyn, db.d_attn_conv_base, d_df_conv_tmp,
-                                    hidden, B, dc.conv_kernel_size, dc.conv_group_size,
-                                    0u, stream);
-            cu::launch_gemm_q(db.attn_q.type, db.attn_q.ptr,
-                              d_df_conv_tmp, d_q, dflash_q_dim, hidden, B, stream);
-            cu::launch_gemm_q(db.attn_k.type, db.attn_k.ptr,
-                              d_df_conv_tmp, d_df_k_noise, dflash_kv_dim, hidden, B, stream);
-            cu::launch_gemm_q(db.attn_v.type, db.attn_v.ptr,
-                              d_df_conv_tmp, d_df_v_noise, dflash_kv_dim, hidden, B, stream);
-            cu::launch_dflash_qk_norm_rope_neox(
-                d_q, d_df_k_noise, db.d_attn_q_norm, db.d_attn_k_norm,
-                B, block_pos0, dc.n_heads, dc.n_kv_heads, dc.head_dim,
-                dc.rope_theta, dc.rms_eps, stream);
-            cu::launch_dflash_attn_noncausal(
-                d_q, db.d_k_ring_f16, db.d_v_ring_f16, d_dflash_ring_pos,
-                d_df_k_noise, d_df_v_noise, d_att,
-                B, block_pos0, dc.n_heads, dc.n_kv_heads, dc.head_dim,
-                dc.sliding_window, dflash_ring_cap, stream);
-            cu::launch_gemm_q(db.attn_output.type, db.attn_output.ptr,
-                              d_att, d_proj, hidden, dflash_q_dim, B, stream);
-            cu::launch_dflash2_conv(d_proj, d_df_dyn, db.d_attn_conv_base, d_df_conv_tmp,
-                                    hidden, B, dc.conv_kernel_size, dc.conv_group_size,
-                                    1u, stream);
-            cu::launch_vec_add(d_x, d_df_conv_tmp, B * hidden, stream);
+            // DFlash does not apply weightless RMSNorm to embeddings.
+            if (emb_gpu) {
+                cu::launch_dequant_rows_batch(emb_qt.type, d_emb, d_tok_ids_dev,
+                                              d_x, hidden, B, stream);
+            }
 
-            cu::launch_rmsnorm(d_x, db.d_ffn_norm, d_xn, hidden, B, dc.rms_eps, stream);
-            cu::launch_gemm_q(db.ffn_conv_proj.type, db.ffn_conv_proj.ptr,
-                              d_xn, d_df_dyn, dflash_conv_proj_dim, hidden, B, stream);
-            cu::launch_dflash2_conv(d_xn, d_df_dyn, db.d_ffn_conv_base, d_df_conv_tmp,
-                                    hidden, B, dc.conv_kernel_size, dc.conv_group_size,
-                                    0u, stream);
-            cu::launch_gemm_q(db.ffn_gate.type, db.ffn_gate.ptr,
-                              d_df_conv_tmp, d_ff1, ff, hidden, B, stream);
-            cu::launch_gemm_q(db.ffn_up.type, db.ffn_up.ptr,
-                              d_df_conv_tmp, d_ff2, ff, hidden, B, stream);
-            cu::launch_silu_mul(d_ff1, d_ff2, B * ff, stream);
-            cu::launch_gemm_q(db.ffn_down.type, db.ffn_down.ptr,
-                              d_ff1, d_proj, hidden, ff, B, stream);
-            cu::launch_dflash2_conv(d_proj, d_df_dyn, db.d_ffn_conv_base, d_df_conv_tmp,
-                                    hidden, B, dc.conv_kernel_size, dc.conv_group_size,
-                                    1u, stream);
-            cu::launch_vec_add(d_x, d_df_conv_tmp, B * hidden, stream);
+            for (uint32_t il = 0; il < dc.n_layers; il++) {
+                const DFlashDevBlock& db = df_blocks[il];
+
+                cu::launch_rmsnorm(d_x, db.d_attn_norm, d_xn, hidden, B, dc.rms_eps, stream);
+                cu::launch_gemm_q(db.attn_conv_proj.type, db.attn_conv_proj.ptr,
+                                  d_xn, d_df_dyn, dflash_conv_proj_dim, hidden, B, stream);
+                cu::launch_dflash2_conv(d_xn, d_df_dyn, db.d_attn_conv_base, d_df_conv_tmp,
+                                        hidden, B, dc.conv_kernel_size, dc.conv_group_size,
+                                        0u, stream);
+                const uint32_t df_qkv_cnt =
+                    uint32_t(cu::gemm_q_uses_q8_1(db.attn_q.type, hidden, B)) +
+                    uint32_t(cu::gemm_q_uses_q8_1(db.attn_k.type, hidden, B)) +
+                    uint32_t(cu::gemm_q_uses_q8_1(db.attn_v.type, hidden, B));
+                const bool df_qkv_preq = (df_qkv_cnt >= 2u) &&
+                                         cu::launch_prepare_x_q8_1(d_df_conv_tmp, hidden, B, stream);
+                cu::launch_gemm_q_preq(db.attn_q.type, db.attn_q.ptr,
+                                       d_df_conv_tmp, d_q, dflash_q_dim, hidden, B, stream, df_qkv_preq);
+                cu::launch_gemm_q_preq(db.attn_k.type, db.attn_k.ptr,
+                                       d_df_conv_tmp, d_df_k_noise, dflash_kv_dim, hidden, B, stream, df_qkv_preq);
+                cu::launch_gemm_q_preq(db.attn_v.type, db.attn_v.ptr,
+                                       d_df_conv_tmp, d_df_v_noise, dflash_kv_dim, hidden, B, stream, df_qkv_preq);
+                cu::launch_dflash_qk_norm_rope_neox(
+                    d_q, d_df_k_noise, db.d_attn_q_norm, db.d_attn_k_norm,
+                    B, 0u, dc.n_heads, dc.n_kv_heads, dc.head_dim,
+                    dc.rope_theta, dc.rms_eps, stream, d_pos_ptr);
+                cu::launch_dflash_attn_noncausal(
+                    d_q, db.d_k_ring_f16, db.d_v_ring_f16, d_dflash_ring_pos,
+                    d_df_k_noise, d_df_v_noise, d_att,
+                    B, 0u, dc.n_heads, dc.n_kv_heads, dc.head_dim,
+                    dc.sliding_window, dflash_ring_cap, stream, d_pos_ptr);
+                cu::launch_gemm_q(db.attn_output.type, db.attn_output.ptr,
+                                  d_att, d_proj, hidden, dflash_q_dim, B, stream);
+                cu::launch_dflash2_conv(d_proj, d_df_dyn, db.d_attn_conv_base, d_df_conv_tmp,
+                                        hidden, B, dc.conv_kernel_size, dc.conv_group_size,
+                                        1u, stream);
+                cu::launch_vec_add(d_x, d_df_conv_tmp, B * hidden, stream);
+
+                cu::launch_rmsnorm(d_x, db.d_ffn_norm, d_xn, hidden, B, dc.rms_eps, stream);
+                cu::launch_gemm_q(db.ffn_conv_proj.type, db.ffn_conv_proj.ptr,
+                                  d_xn, d_df_dyn, dflash_conv_proj_dim, hidden, B, stream);
+                cu::launch_dflash2_conv(d_xn, d_df_dyn, db.d_ffn_conv_base, d_df_conv_tmp,
+                                        hidden, B, dc.conv_kernel_size, dc.conv_group_size,
+                                        0u, stream);
+                const bool df_ffn_preq =
+                    cu::gemm_q_uses_q8_1(db.ffn_gate.type, hidden, B) &&
+                    cu::gemm_q_uses_q8_1(db.ffn_up.type, hidden, B) &&
+                    cu::launch_prepare_x_q8_1(d_df_conv_tmp, hidden, B, stream);
+                cu::launch_gemm_q_preq(db.ffn_gate.type, db.ffn_gate.ptr,
+                                       d_df_conv_tmp, d_ff1, ff, hidden, B, stream, df_ffn_preq);
+                cu::launch_gemm_q_preq(db.ffn_up.type, db.ffn_up.ptr,
+                                       d_df_conv_tmp, d_ff2, ff, hidden, B, stream, df_ffn_preq);
+                cu::launch_silu_mul(d_ff1, d_ff2, B * ff, stream);
+                cu::launch_gemm_q(db.ffn_down.type, db.ffn_down.ptr,
+                                  d_ff1, d_proj, hidden, ff, B, stream);
+                cu::launch_dflash2_conv(d_proj, d_df_dyn, db.d_ffn_conv_base, d_df_conv_tmp,
+                                        hidden, B, dc.conv_kernel_size, dc.conv_group_size,
+                                        1u, stream);
+                cu::launch_vec_add(d_x, d_df_conv_tmp, B * hidden, stream);
+            }
+
+            cu::launch_rmsnorm(d_x, d_df_output_norm, d_xn, hidden, B, dc.rms_eps, stream);
+            const bool df_head_preq =
+                cu::gemm_q_uses_q8_1(df_out_type, hidden, B) &&
+                cu::gemm_q_uses_q8_1(dflash->selector_hidden.type, hidden, B) &&
+                cu::launch_prepare_x_q8_1(d_xn, hidden, B, stream);
+            cu::launch_gemm_q_preq(df_out_type, d_df_output_weight, d_xn, d_logits,
+                                   vocab, hidden, B, stream, df_head_preq);
+
+            if (dc.logit_scale != 0.0f || (dc.final_logit_softcapping > 0.0f && !dc.softcap_post)) {
+                const float scale = (dc.logit_scale != 0.0f) ? dc.logit_scale : 1.0f;
+                const float softcap = (!dc.softcap_post) ? dc.final_logit_softcapping : 0.0f;
+                cu::launch_logit_scale_softcap(d_logits, vocab, B, scale, softcap, stream);
+            }
+
+            cu::launch_gemm_q_preq(dflash->selector_hidden.type, d_df_sel_hidden,
+                                   d_xn, d_df_sel_gate, dc.selector_rank, hidden, B, stream, df_head_preq);
+            cu::launch_dflash2_selector_lattice(
+                d_logits, d_df_sel_gate, d_df_sel_prev, d_df_sel_next,
+                0, B, vocab, dc.selector_rank, dc.selector_top_k,
+                dc.softcap_post, dc.final_logit_softcapping,
+                d_df_cand_ids, d_df_scores, stream, d_anchor_ptr);
+            cu::launch_dflash2_lattice_walk_greedy(
+                d_df_cand_ids, d_df_scores, n_draft, dc.selector_top_k,
+                cfg.dflash_p_min, vocab, d_df_draft_out, stream);
+            CUDA_CHECK(cudaMemcpyAsync(h_df_draft_out, d_df_draft_out,
+                                       size_t(n_draft + 1u) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream));
+
+            guard.active = false;
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            try {
+                CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            } catch (...) {
+                if (graph) (void)cudaGraphDestroy(graph);
+                throw;
+            }
+            CUDA_CHECK(cudaGraphDestroy(graph));
         }
 
-        cu::launch_rmsnorm(d_x, d_df_output_norm, d_xn, hidden, B, dc.rms_eps, stream);
-        cu::launch_gemm_q(df_out_type, d_df_output_weight, d_xn, d_logits,
-                          vocab, hidden, B, stream);
-
-        if (dc.logit_scale != 0.0f || (dc.final_logit_softcapping > 0.0f && !dc.softcap_post)) {
-            const float scale = (dc.logit_scale != 0.0f) ? dc.logit_scale : 1.0f;
-            const float softcap = (!dc.softcap_post) ? dc.final_logit_softcapping : 0.0f;
-            cu::launch_logit_scale_softcap(d_logits, vocab, B, scale, softcap, stream);
-        }
-
-        cu::launch_gemm_q(dflash->selector_hidden.type, d_df_sel_hidden,
-                          d_xn, d_df_sel_gate, dc.selector_rank, hidden, B, stream);
-        cu::launch_dflash2_selector_lattice(
-            d_logits, d_df_sel_gate, d_df_sel_prev, d_df_sel_next,
-            anchor_tok, B, vocab, dc.selector_rank, dc.selector_top_k,
-            dc.softcap_post, dc.final_logit_softcapping,
-            d_df_cand_ids, d_df_scores, stream);
-
-        const uint32_t K = dc.selector_top_k;
-        const size_t cand_count = size_t(B - 1u) * K;
-        const size_t score_count = cand_count * K;
-        CUDA_CHECK(cudaMemcpyAsync(h_df_cand_ids, d_df_cand_ids,
-                                   cand_count * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(h_df_scores, d_df_scores,
-                                   score_count * sizeof(float),
-                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
         sync_stream();
 
-        draft.reserve(n_draft);
-        int32_t pred = 0;
-        for (uint32_t i = 0; i < n_draft; i++) {
-            const int32_t* cands = h_df_cand_ids + size_t(i) * K;
-            const float* sc = h_df_scores + (size_t(i) * K + size_t(pred)) * K;
-            int32_t best_k = 0;
-            for (uint32_t k = 1u; k < K; k++) {
-                if (sc[k] > sc[best_k]) best_k = int32_t(k);
-            }
-            if (cfg.dflash_p_min > 0.0f) {
-                float sum = 0.0f;
-                for (uint32_t k = 0u; k < K; k++) {
-                    sum += std::exp(sc[k] - sc[best_k]);
-                }
-                if (1.0f / sum < cfg.dflash_p_min) break;
-            }
-            pred = best_k;
-            draft.push_back(cands[best_k]);
+        const int32_t raw_cnt = h_df_draft_out[0];
+        const uint32_t cnt = (raw_cnt > 0) ? std::min<uint32_t>(uint32_t(raw_cnt), n_draft) : 0u;
+        draft.reserve(cnt);
+        for (uint32_t i = 0; i < cnt; i++) {
+            draft.push_back(h_df_draft_out[1u + i]);
         }
         return draft;
     }
@@ -1297,8 +1416,7 @@ struct MuseGlimmerCudaEngine::Impl {
         if (max_emit <= 1u || pos_ == 0u || pos_ + 1u >= max_ctx_) return 0u;
         if (!cfg.enable_mtp || cfg.mtp_draft_steps == 0u) return 0u;
         const uint32_t ctx_rem = max_ctx_ - pos_ - 1u;
-        if (has_dflash) {
-            if (dflash_desynced) return 0u;
+        if (has_dflash && !dflash_desynced) {
             const uint32_t cap = std::min({cfg.mtp_draft_steps,
                                            dflash->cfg.block_size - 1u,
                                            max_emit - 1u,
@@ -1315,7 +1433,7 @@ struct MuseGlimmerCudaEngine::Impl {
         seq.reserve(1u + lim);
         seq.push_back(anchor_tok);
         if (lim == 0u) return seq;
-        std::vector<int32_t> drafted = has_dflash
+        std::vector<int32_t> drafted = (has_dflash && !dflash_desynced)
                                            ? dflash_draft(anchor_tok, pos_, lim)
                                            : ngram_draft(anchor_tok, lim);
         for (int32_t tok : drafted) {
@@ -1333,6 +1451,7 @@ struct MuseGlimmerCudaEngine::Impl {
         pos_ = 0u;
         tokens_.clear();
         dflash_desynced = false;
+        dflash_resync_tokens = 0u;
         if (has_dflash && d_dflash_ring_pos) {
             CUDA_CHECK(cudaMemsetAsync(d_dflash_ring_pos, 0xFF,
                                        size_t(dflash_ring_cap) * sizeof(int32_t), stream));
@@ -1499,7 +1618,6 @@ int32_t MuseGlimmerCudaEngine::forward_token(int32_t token_id,
              "MuseGlimmerCudaEngine: sequence exceeded max_ctx");
 
     const uint32_t pos_before = impl_->pos_;
-    const bool capture_df = impl_->has_dflash && !impl_->dflash_desynced;
 
     if (compute_logits) {
         impl_->launch_graphed_target(&token_id, 1u, pos_before, kGraphDecodeGreedy);
@@ -1513,11 +1631,12 @@ int32_t MuseGlimmerCudaEngine::forward_token(int32_t token_id,
                                 impl_->emb_row_bytes, impl_->d_token_embd,
                                 impl_->token_embd_on_gpu, impl_->m.cfg.hidden);
         impl_->run_target_forward(1u, pos_before, nullptr,
-                                  false, false, capture_df, false);
+                                  false, false, impl_->has_dflash, false);
     }
 
-    if (capture_df) {
+    if (impl_->has_dflash) {
         impl_->dflash_inject(1u, pos_before, 0u);
+        impl_->note_dflash_injected(1u);
     }
 
     impl_->tokens_.push_back(token_id);
@@ -1580,6 +1699,7 @@ int32_t MuseGlimmerCudaEngine::prefill(
         if (should_abort && should_abort()) {
             impl_->sync_stream();
             if (impl_->has_dflash && impl_->dflash_desynced) {
+                impl_->dflash_resync_tokens = 0u;
                 CUDA_CHECK(cudaMemsetAsync(
                     impl_->d_dflash_ring_pos, 0xFF,
                     size_t(impl_->dflash_ring_cap) * sizeof(int32_t),
@@ -1611,6 +1731,7 @@ int32_t MuseGlimmerCudaEngine::prefill(
             impl_->dflash_inject(chunk, pos_before, 0u);
         } else if (impl_->has_dflash) {
             impl_->dflash_desynced = true;
+            impl_->dflash_resync_tokens = 0u;
         }
 
         for (uint32_t t = 0; t < chunk; t++) {
@@ -1643,6 +1764,7 @@ int32_t MuseGlimmerCudaEngine::prefill(
 
     if (impl_->has_dflash) {
         impl_->dflash_desynced = false;
+        impl_->dflash_resync_tokens = 0u;
     }
     return next_id;
 }
@@ -1702,8 +1824,9 @@ std::vector<int32_t> MuseGlimmerCudaEngine::forward_speculative_greedy(
     }
     impl_->pos_ = start_pos + n_keep;
 
-    if (impl_->has_dflash && !impl_->dflash_desynced) {
+    if (impl_->has_dflash) {
         impl_->dflash_inject(n_keep, start_pos, 0u);
+        impl_->note_dflash_injected(n_keep);
     }
     return out;
 }
@@ -1732,8 +1855,9 @@ std::vector<int32_t> MuseGlimmerCudaEngine::forward_speculative(
     if (B == 1u) {
         impl_->tokens_.push_back(token_id);
         impl_->pos_ = start_pos + 1u;
-        if (impl_->has_dflash && !impl_->dflash_desynced) {
+        if (impl_->has_dflash) {
             impl_->dflash_inject(1u, start_pos, 0u);
+            impl_->note_dflash_injected(1u);
         }
         auto [acc, chosen] = verify_fn(0u, -1, impl_->logits_host_buf.data());
         (void)acc;
@@ -1769,8 +1893,9 @@ std::vector<int32_t> MuseGlimmerCudaEngine::forward_speculative(
     }
     impl_->pos_ = start_pos + n_keep;
 
-    if (impl_->has_dflash && !impl_->dflash_desynced) {
+    if (impl_->has_dflash) {
         impl_->dflash_inject(n_keep, start_pos, 0u);
+        impl_->note_dflash_injected(n_keep);
     }
     return out;
 }
@@ -1794,8 +1919,9 @@ std::vector<int32_t> MuseGlimmerCudaEngine::forward_speculative_topk(
     if (B == 1u) {
         impl_->tokens_.push_back(token_id);
         impl_->pos_ = start_pos + 1u;
-        if (impl_->has_dflash && !impl_->dflash_desynced) {
+        if (impl_->has_dflash) {
             impl_->dflash_inject(1u, start_pos, 0u);
+            impl_->note_dflash_injected(1u);
         }
         auto [acc, chosen] = verify_topk_fn(
             0u, -1, impl_->h_topk_ids, impl_->h_topk_vals, kTopkWidth);
@@ -1838,8 +1964,9 @@ std::vector<int32_t> MuseGlimmerCudaEngine::forward_speculative_topk(
     }
     impl_->pos_ = start_pos + n_keep;
 
-    if (impl_->has_dflash && !impl_->dflash_desynced) {
+    if (impl_->has_dflash) {
         impl_->dflash_inject(n_keep, start_pos, 0u);
+        impl_->note_dflash_injected(n_keep);
     }
     return out;
 }
@@ -1917,8 +2044,6 @@ void MuseGlimmerCudaEngine::restore_snapshot(const StateSnapshot& snap) {
              "restore_snapshot: SWA buffer size mismatch");
 
     impl_->sync_stream();
-    impl_->pos_ = snap.pos;
-    impl_->tokens_ = snap.tokens;
 
     if (expected_swa > 0u) {
         const uint32_t start_kp = snap.pos - expected_swa;
@@ -1945,6 +2070,7 @@ void MuseGlimmerCudaEngine::restore_snapshot(const StateSnapshot& snap) {
                                        size_t(impl_->dflash_ring_cap) * sizeof(int32_t),
                                        impl_->stream));
             impl_->dflash_desynced = false;
+            impl_->dflash_resync_tokens = 0u;
         } else if (snap.dflash_valid == expected_df &&
                    snap.dflash_k.size() == df_total_bytes &&
                    snap.dflash_v.size() == df_total_bytes) {
@@ -1977,15 +2103,19 @@ void MuseGlimmerCudaEngine::restore_snapshot(const StateSnapshot& snap) {
                                        size_t(impl_->dflash_ring_cap) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, impl_->stream));
             impl_->dflash_desynced = false;
+            impl_->dflash_resync_tokens = 0u;
         } else {
             CUDA_CHECK(cudaMemsetAsync(impl_->d_dflash_ring_pos, 0xFF,
                                        size_t(impl_->dflash_ring_cap) * sizeof(int32_t),
                                        impl_->stream));
             impl_->dflash_desynced = true;
+            impl_->dflash_resync_tokens = 0u;
         }
     }
 
     impl_->sync_stream();
+    impl_->pos_ = snap.pos;
+    impl_->tokens_ = snap.tokens;
 }
 
 size_t MuseGlimmerCudaEngine::estimate_full_session_bytes() const {
@@ -2117,11 +2247,13 @@ bool MuseGlimmerCudaEngine::restore_full_session_mem(const std::vector<uint8_t>&
             }
             impl_->write_dflash_ring_pos_for_range(hdr.pos, hdr.dflash_valid);
             impl_->dflash_desynced = false;
+            impl_->dflash_resync_tokens = 0u;
         } else {
             CUDA_CHECK(cudaMemsetAsync(impl_->d_dflash_ring_pos, 0xFF,
                                        size_t(impl_->dflash_ring_cap) * sizeof(int32_t),
                                        impl_->stream));
             impl_->dflash_desynced = (hdr.pos > 0u);
+            impl_->dflash_resync_tokens = 0u;
         }
     }
 
@@ -2135,6 +2267,16 @@ bool MuseGlimmerCudaEngine::save_full_session(const std::string& file_path) cons
     if (impl_->tokens_.size() != impl_->pos_) return false;
     FILE* f = std::fopen(file_path.c_str(), "wb");
     if (!f) return false;
+    struct FileCloser {
+        FILE* fp = nullptr;
+        ~FileCloser() { if (fp) std::fclose(fp); }
+        bool close_checked() {
+            if (!fp) return true;
+            FILE* t = fp;
+            fp = nullptr;
+            return std::fclose(t) == 0;
+        }
+    } closer{f};
 
     std::vector<char> stdio_buf(kIoChunkBytes);
     std::setvbuf(f, stdio_buf.data(), _IOFBF, stdio_buf.size());
@@ -2212,36 +2354,33 @@ bool MuseGlimmerCudaEngine::save_full_session(const std::string& file_path) cons
         }
     }
 
-    const bool closed_ok = (std::fclose(f) == 0);
+    const bool closed_ok = closer.close_checked();
     return ok && closed_ok;
 }
 
 bool MuseGlimmerCudaEngine::restore_full_session(const std::string& file_path) {
     FILE* f = std::fopen(file_path.c_str(), "rb");
     if (!f) return false;
+    struct FileCloser {
+        FILE* fp = nullptr;
+        ~FileCloser() { if (fp) std::fclose(fp); }
+        void close_now() { if (fp) { std::fclose(fp); fp = nullptr; } }
+    } closer{f};
 
     std::vector<char> stdio_buf(kIoChunkBytes);
     std::setvbuf(f, stdio_buf.data(), _IOFBF, stdio_buf.size());
 
 #if defined(_WIN32)
-    if (_fseeki64(f, 0, SEEK_END) != 0) {
-        std::fclose(f);
-        return false;
-    }
+    if (_fseeki64(f, 0, SEEK_END) != 0) return false;
     const __int64 file_len = _ftelli64(f);
     if (file_len < __int64(sizeof(MuseSessionHeader)) || _fseeki64(f, 0, SEEK_SET) != 0) {
-        std::fclose(f);
         return false;
     }
     const uint64_t total_file_bytes = static_cast<uint64_t>(file_len);
 #else
-    if (fseeko(f, 0, SEEK_END) != 0) {
-        std::fclose(f);
-        return false;
-    }
+    if (fseeko(f, 0, SEEK_END) != 0) return false;
     const off_t file_len = ftello(f);
     if (file_len < off_t(sizeof(MuseSessionHeader)) || fseeko(f, 0, SEEK_SET) != 0) {
-        std::fclose(f);
         return false;
     }
     const uint64_t total_file_bytes = static_cast<uint64_t>(file_len);
@@ -2250,7 +2389,6 @@ bool MuseGlimmerCudaEngine::restore_full_session(const std::string& file_path) {
     MuseSessionHeader hdr{};
     if (std::fread(&hdr, 1u, sizeof(hdr), f) != sizeof(hdr) ||
         !impl_->validate_session_header(hdr, total_file_bytes)) {
-        std::fclose(f);
         return false;
     }
 
@@ -2258,12 +2396,10 @@ bool MuseGlimmerCudaEngine::restore_full_session(const std::string& file_path) {
     if (hdr.pos > 0u) {
         const size_t tok_bytes = size_t(hdr.pos) * sizeof(int32_t);
         if (std::fread(new_tokens.data(), 1u, tok_bytes, f) != tok_bytes) {
-            std::fclose(f);
             return false;
         }
         for (int32_t tid : new_tokens) {
             if (tid < 0 || uint32_t(tid) >= impl_->m.cfg.vocab) {
-                std::fclose(f);
                 return false;
             }
         }
@@ -2336,16 +2472,18 @@ bool MuseGlimmerCudaEngine::restore_full_session(const std::string& file_path) {
             if (ok) {
                 impl_->write_dflash_ring_pos_for_range(hdr.pos, hdr.dflash_valid);
                 impl_->dflash_desynced = false;
+                impl_->dflash_resync_tokens = 0u;
             }
         } else {
             CUDA_CHECK(cudaMemsetAsync(impl_->d_dflash_ring_pos, 0xFF,
                                        size_t(impl_->dflash_ring_cap) * sizeof(int32_t),
                                        impl_->stream));
             impl_->dflash_desynced = (hdr.pos > 0u);
+            impl_->dflash_resync_tokens = 0u;
         }
     }
 
-    std::fclose(f);
+    closer.close_now();
     if (!ok) {
         impl_->reset_state();
         return false;
@@ -2416,6 +2554,7 @@ void MuseGlimmerCudaEngine::populate_synthetic_context(uint32_t target_pos) {
             impl_->write_dflash_ring_pos_for_range(target_pos, valid_df);
         }
         impl_->dflash_desynced = false;
+        impl_->dflash_resync_tokens = 0u;
     }
 
     impl_->sync_stream();

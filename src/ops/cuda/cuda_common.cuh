@@ -313,6 +313,17 @@ extern int32_t*            g_topk64_idx;
 extern int32_t*            g_iq_i8;
 extern float*              g_iq_sc;
 
+template <typename T>
+inline void cu_malloc_checked(T** ptr, size_t bytes, const char* name) {
+    *ptr = nullptr;
+    const cudaError_t err = cudaMalloc(reinterpret_cast<void**>(ptr), bytes);
+    if (err != cudaSuccess) {
+        *ptr = nullptr;
+        throw Error(std::string("cudaMalloc failed (") + name + ", " +
+                    std::to_string(bytes) + " B): " + cudaGetErrorString(err));
+    }
+}
+
 void ensure_internal_scratch();
 void configure_hist_smem();
 
@@ -349,6 +360,18 @@ __device__ __forceinline__ void d_mma_m16n8k32_s8(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1),
           "r"(z), "r"(z), "r"(z), "r"(z));
+}
+
+__device__ __forceinline__ void d_mma_m16n8k16_f16_acc(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1));
 }
 #endif
 

@@ -6,6 +6,7 @@
 #include "format/tokenizer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -68,6 +69,7 @@ inline std::string json_stringify(const json::Value& v) {
             return buf;
         }
         case json::Value::Kind::Double: {
+            if (!std::isfinite(v.d)) return "null";
             char buf[64];
             snprintf(buf, sizeof(buf), "%.15g", v.d);
             return buf;
@@ -348,6 +350,18 @@ inline bool is_id_prefix(const std::vector<int32_t>& prefix, const std::vector<i
            std::equal(prefix.begin(), prefix.end(), full.begin());
 }
 
+inline std::string sanitize_chat_role(const std::string& role) {
+    std::string safe;
+    safe.reserve(role.size());
+    for (char c : role) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            safe.push_back(c);
+        }
+    }
+    return safe.empty() ? std::string("user") : safe;
+}
+
 // Render OpenAI chat `messages` + optional `tools` into Qwen4's exact native format.
 inline std::string render_qwen4_chat(const json::Value& body, const std::string& effort,
                                      bool preserve_thinking = true) {
@@ -426,7 +440,7 @@ inline std::string render_qwen4_chat(const json::Value& body, const std::string&
                 out += "<|im_end|>\n";
             } else {
                 out += "<|im_start|>";
-                out += role;
+                out += sanitize_chat_role(role);
                 out += "\n";
                 out += content;
                 out += "<|im_end|>\n";
@@ -594,8 +608,9 @@ inline EncodedChatPrompt encode_qwen4_chat(const Tokenizer& tok, const json::Val
                 plain += "\n";
                 flush_plain(res.base_ids);
             } else {
+                const std::string safe_role = sanitize_chat_role(role);
                 emit_ctrl(res.base_ids, "<|im_start|>");
-                plain += role;
+                plain += safe_role;
                 plain += "\n";
                 plain += content;
                 emit_ctrl(res.base_ids, "<|im_end|>");

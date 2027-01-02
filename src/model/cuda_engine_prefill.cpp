@@ -14,6 +14,9 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
     const ModelConfig& cfg = m.cfg;
     F8_CHECK(B <= max_batch, "step_batch: B > max_batch");
     F8_CHECK(pos + B <= ecfg.max_ctx, "Qwen4CudaEngine: sequence exceeded max_ctx");
+    for (uint32_t t = 0; t < B; t++) {
+        F8_CHECK(toks[t] >= 0 && uint32_t(toks[t]) < cfg.vocab, "step_batch: token_id out of range");
+    }
     if (compute_all_logits) F8_CHECK(B <= kMaxLogitsBatch, "compute_all_logits requires B <= 8");
     if (save_spec_snaps) F8_CHECK(mtp_ready && B <= kMaxLogitsBatch, "save_spec_snaps requires mtp_ready and B <= 8");
 
@@ -36,6 +39,8 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
     const uint32_t max_k_pools = cfg.sparse.indexer_top_k / pool_sz;
 
     double bp_engram = 0, bp_attn = 0, bp_qsa = 0, bp_router = 0, bp_gmoe = 0, bp_cpu_moe = 0, bp_prom = 0, bp_tail = 0;
+    double bp_cpu_light = 0, bp_off_wait = 0;
+    uint32_t bp_off_exps = 0;
     Timer t_batch_all;
 
     // 1. Batch token embedding on CPU mmap -> pinned h_emb -> GPU + upload start_pos!
@@ -1092,43 +1097,53 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                     const uint32_t cnt = slot_cnt[sl];
                     if (cnt == 0u) continue;
                     slot_cur[sl] = off;
-                    h_wmma_slot_off[ns] = size_t(sl) * db.exp_total_bytes;
-                    for (uint32_t j = 0; j < cnt; j += cu::kMoeWmmaTileM) {
-                        if (n_tiles < 1024u) {
-                            h_wmma_tiles[n_tiles] = cu::MoeWmmaTile{
-                                ns, off + j, std::min<uint32_t>(cu::kMoeWmmaTileM, cnt - j)};
-                        }
-                        n_tiles++;
-                    }
+                    n_tiles += (cnt + cu::kMoeWmmaTileM - 1u) / cu::kMoeWmmaTileM;
                     off += cnt;
                     ns++;
                 }
                 if (n_tiles <= 1024u) {
+                    auto align16 = [](size_t n) -> size_t { return (n + 15u) & ~size_t(15u); };
+                    const size_t off_slot = 0u;
+                    const size_t off_tiles = align16(off_slot + size_t(ns) * sizeof(size_t));
+                    const size_t off_toks = align16(off_tiles + size_t(n_tiles) * sizeof(cu::MoeWmmaTile));
+                    const size_t off_w = align16(off_toks + size_t(n_gpu_tasks) * sizeof(uint32_t));
+                    const size_t meta_bytes = off_w + size_t(n_gpu_tasks) * sizeof(float);
+
+                    auto* h_slot = reinterpret_cast<size_t*>(h_wmma_meta + off_slot);
+                    auto* h_tiles = reinterpret_cast<cu::MoeWmmaTile*>(h_wmma_meta + off_tiles);
+                    auto* h_toks = reinterpret_cast<uint32_t*>(h_wmma_meta + off_toks);
+                    auto* h_w = reinterpret_cast<float*>(h_wmma_meta + off_w);
+
+                    uint32_t si = 0u, ti = 0u;
+                    for (uint32_t sl = 0; sl < mc.n_slots; sl++) {
+                        const uint32_t cnt = slot_cnt[sl];
+                        if (cnt == 0u) continue;
+                        const uint32_t base_off = slot_cur[sl];
+                        h_slot[si] = size_t(sl) * db.exp_total_bytes;
+                        for (uint32_t j = 0; j < cnt; j += cu::kMoeWmmaTileM) {
+                            h_tiles[ti++] = cu::MoeWmmaTile{
+                                si, base_off + j, std::min<uint32_t>(cu::kMoeWmmaTileM, cnt - j)};
+                        }
+                        si++;
+                    }
                     for (uint32_t t = 0; t < B; t++) {
                         const uint32_t nh = h_bt_tok_nhits[t];
                         for (uint32_t k = 0; k < nh; k++) {
                             const uint32_t idx8 = t * 8u + k;
                             const uint32_t tid = h_bt_tok_tid[idx8];
                             const uint32_t dst = slot_cur[hit_slot_buf[tid]]++;
-                            h_wmma_toks[dst] = t;
-                            h_wmma_w[dst] = h_bt_tok_w[idx8];
+                            h_toks[dst] = t;
+                            h_w[dst] = h_bt_tok_w[idx8];
                         }
                     }
-                    CUDA_OK(cudaMemcpyAsync(d_wmma_slot_off, h_wmma_slot_off,
-                                            size_t(ns) * sizeof(size_t),
-                                            cudaMemcpyHostToDevice, stream));
-                    CUDA_OK(cudaMemcpyAsync(d_wmma_tiles, h_wmma_tiles,
-                                            size_t(n_tiles) * sizeof(cu::MoeWmmaTile),
-                                            cudaMemcpyHostToDevice, stream));
-                    CUDA_OK(cudaMemcpyAsync(d_wmma_toks, h_wmma_toks,
-                                            size_t(n_gpu_tasks) * sizeof(uint32_t),
-                                            cudaMemcpyHostToDevice, stream));
-                    CUDA_OK(cudaMemcpyAsync(d_wmma_w, h_wmma_w,
-                                            size_t(n_gpu_tasks) * sizeof(float),
+                    CUDA_OK(cudaMemcpyAsync(d_wmma_meta, h_wmma_meta, meta_bytes,
                                             cudaMemcpyHostToDevice, stream));
                     cu::launch_moe_gpu_wmma_grouped(
-                        mc.d_pool, d_wmma_slot_off, d_wmma_tiles, n_tiles,
-                        d_wmma_toks, d_wmma_w,
+                        mc.d_pool,
+                        reinterpret_cast<const size_t*>(d_wmma_meta + off_slot),
+                        reinterpret_cast<const cu::MoeWmmaTile*>(d_wmma_meta + off_tiles), n_tiles,
+                        reinterpret_cast<const uint32_t*>(d_wmma_meta + off_toks),
+                        reinterpret_cast<const float*>(d_wmma_meta + off_w),
                         b.ffn_gate_exps.type, db.exp_gate_bytes,
                         b.ffn_up_exps.type, db.exp_up_bytes,
                         b.ffn_down_exps.type,
@@ -1241,17 +1256,17 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                                   [&](uint32_t a, uint32_t c) { return miss_cnt[a] > miss_cnt[c]; });
                     }
                 } else {
-                    // Dynamic equilibrium CPU vs PCIe-GPU split per layer
+                    // Dynamic equilibrium CPU vs PCIe-GPU split per layer (byte-size & quant-aware)
                     const bool is_iq3 = (b.ffn_gate_exps.type == GGML_IQ3_S);
                     const float cpu_base = is_iq3 ? 0.055f : 0.045f;
                     const float cpu_per_tok = is_iq3 ? 0.0085f : 0.0065f;
-                    const float pcie_per_exp = 0.145f;
+                    const float pcie_per_exp = float(db.exp_total_bytes) * (1.0f / 11.8e6f) + 0.008f;
                     float est_cpu_ms = 0.0f;
                     for (uint32_t e = 0; e < cfg.moe.n_experts; e++) {
                         const uint32_t cnt = miss_cnt[e];
                         if (cnt > 0u) {
                             est_cpu_ms += cpu_base + cpu_per_tok * float(cnt);
-                            if (cnt >= 10u) offload_eids_buf.push_back(e);
+                            if (cnt >= 8u) offload_eids_buf.push_back(e);
                         }
                     }
                     if (!offload_eids_buf.empty()) {
@@ -1291,7 +1306,7 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                             ch_tk += cnt;
                             ch_tiles += (cnt + cu::kMoeWmmaTileM - 1u) / cu::kMoeWmmaTileM;
                         }
-                        if (ch_tk > max_batch * kOffloadExps || ch_tiles > 512u) {
+                        if (ch_tk > max_batch * kOffloadExps || ch_tiles > kOffloadMaxTiles) {
                             meta_ok = false;
                             break;
                         }
@@ -1328,6 +1343,7 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                         offload_cv_.notify_one();
 
                         has_cpu_out = !cpu_light_tasks_buf.empty();
+                        Timer t_cl;
                         if (has_cpu_out) {
                             moe_cpu_experts_batch(
                                 cpu_light_tasks_buf.data(), uint32_t(cpu_light_tasks_buf.size()), B,
@@ -1336,7 +1352,9 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                                 b.ffn_down_exps.data, b.ffn_down_exps.type,
                                 h_cur, h_cpu_y, hidden, cfg.moe.expert_ff, &pool);
                         }
+                        if (profile_enabled && B >= 32) bp_cpu_light += t_cl.ms();
 
+                        Timer t_ow;
                         std::exception_ptr worker_err = nullptr;
                         {
                             std::unique_lock<std::mutex> lk(offload_mtx_);
@@ -1344,16 +1362,21 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                             worker_err = offload_err_;
                             offload_err_ = nullptr;
                         }
+                        if (profile_enabled && B >= 32) {
+                            bp_off_wait += t_ow.ms();
+                            bp_off_exps += n_off;
+                        }
                         if (worker_err) std::rethrow_exception(worker_err);
                         ran_offload = true;
                     }
                 }
             }
             if (!ran_offload && B >= 2u && B <= kMaxLogitsBatch &&
-                !all_vram_trunk && use_pcie_split && d_pcie_miss_pool != nullptr &&
+                !all_vram_trunk && use_pcie_split && d_pcie_miss_pool[0] != nullptr &&
                 db.exp_total_bytes <= max_pcie_exp_bytes && cfg.moe.n_experts <= 256u) {
-                // Hybrid CPU + PCIe miss split (Basalt rule): stream heaviest missed experts
-                // to GPU concurrently while CPU computes lighter missed experts.
+                // Double-buffered cost-equilibrium Hybrid CPU + PCIe miss split:
+                // stream heaviest missed experts to GPU over PCIe concurrently while CPU
+                // computes lighter missed experts, minimizing pack + max(pcie, cpu_rem).
                 uint32_t miss_cnt[256] = {};
                 uint32_t miss_eids[64] = {};
                 uint32_t n_unique_misses = 0u;
@@ -1363,39 +1386,41 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                     }
                     miss_cnt[tk.expert_id]++;
                 }
-                if (n_unique_misses >= 4u) {
+                if (n_unique_misses >= 2u) {
                     std::sort(miss_eids, miss_eids + n_unique_misses,
                               [&](uint32_t a, uint32_t c) { return miss_cnt[a] > miss_cnt[c]; });
-                    const uint32_t max_pick = std::min<uint32_t>(kPcieMissSlots, n_unique_misses / 3u);
+                    const bool is_iq3 = (b.ffn_gate_exps.type == GGML_IQ3_S);
+                    const float cpu_base = is_iq3 ? 0.125f : 0.095f;
+                    const float cpu_extra = is_iq3 ? 0.030f : 0.020f;
+                    const float pack_ms = float(db.exp_total_bytes) * (1.0f / 45.0e6f);
+                    const float pcie_xfer_ms = float(db.exp_total_bytes) * (1.0f / 12.8e6f) + 0.006f;
+                    const float pcie_fixed = 0.022f;
+                    float total_cpu_ms = 0.0f;
+                    for (uint32_t i = 0u; i < n_unique_misses; i++) {
+                        const uint32_t cnt = miss_cnt[miss_eids[i]];
+                        total_cpu_ms += cpu_base + cpu_extra * float(cnt - 1u);
+                    }
+                    const uint32_t max_pick = std::min<uint32_t>(kPcieMissSlots, n_unique_misses);
+                    float best_ms = total_cpu_ms;
                     uint32_t k_pcie = 0u;
-                    while (k_pcie < max_pick &&
-                           (n_unique_misses >= 6u || miss_cnt[miss_eids[k_pcie]] >= 2u)) {
-                        k_pcie++;
+                    float rem_cpu = total_cpu_ms;
+                    for (uint32_t k = 1u; k <= max_pick; k++) {
+                        const uint32_t cnt = miss_cnt[miss_eids[k - 1u]];
+                        rem_cpu -= (cpu_base + cpu_extra * float(cnt - 1u));
+                        const float est_pcie = pcie_fixed + float(k) * pcie_xfer_ms;
+                        const float makespan = float(k) * pack_ms + std::max(est_pcie, rem_cpu);
+                        if (makespan + 0.008f < best_ms) {
+                            best_ms = makespan;
+                            k_pcie = k;
+                        }
                     }
                     if (k_pcie > 0u) {
-                        if (pcie_miss_pending) {
-                            CUDA_OK(cudaEventSynchronize(ev_pcie_miss));
-                            pcie_miss_pending = false;
+                        const uint32_t bi = pcie_miss_buf_idx++ & (kPcieMissBufs - 1u);
+                        if (pcie_miss_pending[bi]) {
+                            CUDA_OK(cudaEventSynchronize(ev_pcie_miss[bi]));
+                            pcie_miss_pending[bi] = false;
                         }
-                        const auto* g_base = static_cast<const uint8_t*>(b.ffn_gate_exps.data);
-                        const auto* u_base = static_cast<const uint8_t*>(b.ffn_up_exps.data);
-                        const auto* d_base = static_cast<const uint8_t*>(b.ffn_down_exps.data);
-                        auto pack_slot = [&](uint32_t s) {
-                            const uint32_t eid = miss_eids[s];
-                            uint8_t* dst = h_pcie_miss_stage + size_t(s) * db.exp_total_bytes;
-                            std::memcpy(dst, g_base + size_t(eid) * db.exp_gate_bytes, db.exp_gate_bytes);
-                            std::memcpy(dst + db.exp_gate_bytes,
-                                        u_base + size_t(eid) * db.exp_up_bytes, db.exp_up_bytes);
-                            std::memcpy(dst + db.exp_gate_bytes + db.exp_up_bytes,
-                                        d_base + size_t(eid) * db.exp_down_bytes, db.exp_down_bytes);
-                        };
-                        if (k_pcie >= 2u) {
-                            pool.parallel_range(k_pcie, [&](uint32_t s0, uint32_t s1) {
-                                for (uint32_t s = s0; s < s1; s++) pack_slot(s);
-                            });
-                        } else {
-                            pack_slot(0u);
-                        }
+                        pack_experts_to_pinned(h_pcie_miss_stage[bi], miss_eids, k_pcie, b, db);
 
                         int32_t eid_to_slot[256];
                         std::fill(eid_to_slot, eid_to_slot + cfg.moe.n_experts, -1);
@@ -1418,29 +1443,29 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                             }
                         }
 
-                        if (pcie_miss_done_pending) {
-                            CUDA_OK(cudaStreamWaitEvent(copy_stream, ev_pcie_miss_done, 0));
-                            pcie_miss_done_pending = false;
+                        if (pcie_miss_done_pending[bi]) {
+                            CUDA_OK(cudaStreamWaitEvent(copy_stream, ev_pcie_miss_done[bi], 0));
+                            pcie_miss_done_pending[bi] = false;
                         }
                         const size_t copy_bytes = size_t(k_pcie) * db.exp_total_bytes;
-                        CUDA_OK(cudaMemcpyAsync(d_pcie_miss_pool, h_pcie_miss_stage, copy_bytes,
+                        CUDA_OK(cudaMemcpyAsync(d_pcie_miss_pool[bi], h_pcie_miss_stage[bi], copy_bytes,
                                                 cudaMemcpyHostToDevice, copy_stream));
-                        CUDA_OK(cudaEventRecord(ev_pcie_miss, copy_stream));
-                        pcie_miss_pending = true;
+                        CUDA_OK(cudaEventRecord(ev_pcie_miss[bi], copy_stream));
+                        pcie_miss_pending[bi] = true;
                         (void)cudaStreamQuery(copy_stream);
 
-                        CUDA_OK(cudaStreamWaitEvent(stream, ev_pcie_miss, 0));
+                        CUDA_OK(cudaStreamWaitEvent(stream, ev_pcie_miss[bi], 0));
                         const void* d_x_preq = (hidden <= 8192u && (hidden & 31u) == 0u)
                             ? d_cur_q8_1 : nullptr;
                         cu::launch_moe_gpu_hits_grouped(
-                            d_pcie_miss_pool, pcie_batch,
+                            d_pcie_miss_pool[bi], pcie_batch,
                             b.ffn_gate_exps.type, db.exp_gate_bytes,
                             b.ffn_up_exps.type, db.exp_up_bytes,
                             b.ffn_down_exps.type,
                             d_cur, d_moe_act, d_sub_out,
                             hidden, cfg.moe.expert_ff, stream, d_x_preq, true);
-                        CUDA_OK(cudaEventRecord(ev_pcie_miss_done, stream));
-                        pcie_miss_done_pending = true;
+                        CUDA_OK(cudaEventRecord(ev_pcie_miss_done[bi], stream));
+                        pcie_miss_done_pending[bi] = true;
                         (void)cudaStreamQuery(stream);
 
                         has_cpu_out = !cpu_light_tasks_buf.empty();
@@ -1505,29 +1530,49 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
                         }
                         st.moe_promotions++;
                     }
-                } else if (B <= kMaxLogitsBatch) {
+                } else if (B <= kMaxLogitsBatch && ecfg.max_promotions_per_tok > 0u) {
                     const uint32_t prom_lim = (post_prefill_warm_steps > 0)
-                        ? std::max<uint32_t>(ecfg.max_promotions_per_tok, 16u)
-                        : ecfg.max_promotions_per_tok;
-                    for (size_t ci = 0; ci < cpu_tasks.size() && promotions_this_batch < prom_lim; ci++) {
-                        uint32_t eid = cpu_tasks[ci].expert_id;
-                        if (mc.expert_to_slot[eid] >= 0 || mc.freq[eid] < 2) continue;
-                        uint32_t min_f = mc.freq[eid];
-                        int32_t victim = -1;
-                        for (uint32_t sl = 0; sl < mc.n_slots; sl++) {
-                            if (sl < 256u && slot_hit_now[sl]) continue;
-                            int32_t ce = mc.slot_to_expert[sl];
-                            if (ce >= 0 && mc.freq[ce] < min_f) {
-                                min_f = mc.freq[ce];
-                                victim = int32_t(sl);
-                                if (min_f <= 1) break;
+                        ? std::max<uint32_t>(ecfg.max_promotions_per_tok * 2u, 16u)
+                        : std::min<uint32_t>(16u, ecfg.max_promotions_per_tok * 2u);
+                    if (promotions_this_batch < prom_lim) {
+                        uint32_t cand[64];
+                        uint32_t nc = 0u;
+                        uint8_t seen[256] = {};
+                        for (const auto& tk : cpu_tasks) {
+                            const uint32_t eid = tk.expert_id;
+                            if (eid < 256u && !seen[eid] && mc.expert_to_slot[eid] < 0 && mc.freq[eid] >= 2u) {
+                                seen[eid] = 1u;
+                                if (nc < 64u) cand[nc++] = eid;
                             }
                         }
-                        if (victim >= 0) {
-                            if (uint32_t(victim) < 256u) slot_hit_now[victim] = 1u;
-                            defer_promote_expert(il, eid, uint32_t(victim), false);
-                            st.moe_promotions++;
-                            promotions_this_batch++;
+                        if (nc > 1u) {
+                            std::sort(cand, cand + nc, [&](uint32_t a, uint32_t c) {
+                                return mc.freq[a] > mc.freq[c];
+                            });
+                        }
+                        // Cap to 1 promotion per warm layer so deep layers (10..39) never starve!
+                        const uint32_t layer_cap = (post_prefill_warm_steps > 0) ? 2u : 1u;
+                        uint32_t layer_proms = 0u;
+                        for (uint32_t ci = 0u; ci < nc && layer_proms < layer_cap && promotions_this_batch < prom_lim; ci++) {
+                            const uint32_t eid = cand[ci];
+                            uint32_t min_f = mc.freq[eid];
+                            int32_t victim = -1;
+                            for (uint32_t sl = 0; sl < mc.n_slots; sl++) {
+                                if (sl < 256u && slot_hit_now[sl]) continue;
+                                int32_t ce = mc.slot_to_expert[sl];
+                                if (ce >= 0 && mc.freq[ce] < min_f) {
+                                    min_f = mc.freq[ce];
+                                    victim = int32_t(sl);
+                                    if (min_f <= 1) break;
+                                }
+                            }
+                            if (victim >= 0) {
+                                if (uint32_t(victim) < 256u) slot_hit_now[victim] = 1u;
+                                defer_promote_expert(il, eid, uint32_t(victim), false);
+                                st.moe_promotions++;
+                                promotions_this_batch++;
+                                layer_proms++;
+                            }
                         }
                     }
                 }
@@ -1576,8 +1621,8 @@ int32_t Qwen4CudaEngine::Impl::step_batch(const int32_t* toks, uint32_t B, bool 
     if (profile_enabled && B >= 32) {
         CUDA_OK(cudaStreamSynchronize(stream));
         bp_tail = t_batch_all.ms();
-        fprintf(stderr, "[batch profile B=%u pos=%u] total=%.1fms (%.1f tok/s) | gpu_wait=%.1fms | cpu_moe=%.1fms\n",
-                B, pos, bp_tail, B * 1000.0 / bp_tail, bp_router, bp_cpu_moe);
+        fprintf(stderr, "[batch profile B=%u pos=%u] total=%.1fms (%.1f tok/s) | gpu_wait=%.1fms | cpu_moe=%.1fms (cpu=%.1fms off_wait=%.1fms off_exps=%u)\n",
+                B, pos, bp_tail, B * 1000.0 / bp_tail, bp_router, bp_cpu_moe, bp_cpu_light, bp_off_wait, bp_off_exps);
     } else if (profile_enabled && save_spec_snaps) {
         last_spec_gpu_wait_ms = bp_router;
         last_spec_cpu_moe_ms = bp_cpu_moe;

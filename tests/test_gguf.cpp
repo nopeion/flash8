@@ -175,6 +175,54 @@ int main() {
             }
         }
 
+        // Test 3: Lightweight probe_gguf_arch() + malformed GGUF overflow / OOB rejection
+        if (probe_gguf_arch(path.string()) != "glm5next") {
+            printf("FAIL probe_gguf_arch\n"); return 1;
+        }
+        {
+            // Tensor dims [2^32, 2^32] -> 64-bit multiplication overflow must be rejected
+            std::vector<uint8_t> bad;
+            bad.insert(bad.end(), {'G', 'G', 'U', 'F'});
+            put_u32(bad, 3);
+            put_u64(bad, 1);  // 1 tensor
+            put_u64(bad, 0);  // 0 kvs
+            put_str(bad, "evil.weight");
+            put_u32(bad, 2);
+            put_u64(bad, 1ull << 32);
+            put_u64(bad, 1ull << 32);
+            put_u32(bad, GGML_F32);
+            put_u64(bad, 0);
+            bad.resize((bad.size() + 31) / 32 * 32 + 64, 0);
+            auto bad_p = tmp / "f8_bad_overflow.gguf";
+            { std::ofstream f(bad_p, std::ios::binary); f.write(reinterpret_cast<const char*>(bad.data()), bad.size()); }
+            bool threw = false;
+            try { GgufFile gb(bad_p.string()); } catch (const std::exception&) { threw = true; }
+            std::error_code ec;
+            std::filesystem::remove(bad_p, ec);
+            if (!threw) { printf("FAIL did not reject 64-bit tensor dim overflow\n"); return 1; }
+        }
+        {
+            // Tensor offset near UINT64_MAX -> wraparound must be rejected
+            std::vector<uint8_t> bad;
+            bad.insert(bad.end(), {'G', 'G', 'U', 'F'});
+            put_u32(bad, 3);
+            put_u64(bad, 1);
+            put_u64(bad, 0);
+            put_str(bad, "evil_off.weight");
+            put_u32(bad, 1);
+            put_u64(bad, 4);
+            put_u32(bad, GGML_F32);
+            put_u64(bad, UINT64_MAX - 8ull);
+            bad.resize((bad.size() + 31) / 32 * 32 + 64, 0);
+            auto bad_p = tmp / "f8_bad_offset.gguf";
+            { std::ofstream f(bad_p, std::ios::binary); f.write(reinterpret_cast<const char*>(bad.data()), bad.size()); }
+            bool threw = false;
+            try { GgufFile gb(bad_p.string()); } catch (const std::exception&) { threw = true; }
+            std::error_code ec;
+            std::filesystem::remove(bad_p, ec);
+            if (!threw) { printf("FAIL did not reject wraparound tensor offset\n"); return 1; }
+        }
+
         printf("gguf test: OK\n");
         return 0;
     } catch (const std::exception& e) {

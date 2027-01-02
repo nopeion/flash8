@@ -22,6 +22,8 @@ call "%VS_DIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 rem 2. Locate cmake, ninja, and nvcc (prefer PATH, fallback to VS bundled / CUDA_PATH)
 set "CMAKE=cmake"
 where cmake >nul 2>&1 || set "CMAKE=%VS_DIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+set "CTEST=ctest"
+where ctest >nul 2>&1 || set "CTEST=%VS_DIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe"
 set "NINJA=ninja"
 where ninja >nul 2>&1 || set "NINJA=%VS_DIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 
@@ -64,8 +66,16 @@ if /i "%ARG%"=="build" (
     exit /b %ERRORLEVEL%
 )
 if /i "%ARG%"=="test" (
+    if not exist "%BUILD_DIR%\build.ninja" (
+        "%CMAKE%" -S "%~dp0.." -B "%BUILD_DIR%" -G Ninja ^
+            -DCMAKE_MAKE_PROGRAM="%NINJA%" ^
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DF8_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCH% ^
+            -DCMAKE_CUDA_COMPILER="%NVCC%" || exit /b 1
+    )
     "%CMAKE%" --build "%BUILD_DIR%" || exit /b 1
-    ctest --test-dir "%BUILD_DIR%" --output-on-failure || exit /b 1
+    "%CTEST%" --test-dir "%BUILD_DIR%" --output-on-failure || exit /b 1
     exit /b 0
 )
 if /i "%ARG%"=="clean" (

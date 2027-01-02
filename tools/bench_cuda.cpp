@@ -73,11 +73,7 @@ int main(int argc, char** argv) {
     const uint32_t headroom_mib = pos_args.size() >= 6 ? uint32_t(std::atoi(pos_args[5].c_str())) : 830;
 
     try {
-        std::string arch;
-        {
-            GgufFile probe(path);
-            arch = probe.arch();
-        }
+        const std::string arch = probe_gguf_arch(path);
 
         if (arch == "muse-glimmer") {
             Timer t_load;

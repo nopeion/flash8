@@ -59,6 +59,7 @@ struct StateSnapshot {
     std::vector<float> gdn_S;
     std::vector<float> ple_conv;
     std::vector<float> idx_raw_tail;
+    std::vector<float> last_h_trunk;
     int32_t ple_prev[4] = {-1, -1, -1, -1};
 
     // Muse-Glimmer SWA ring + optional DFlash-2 ring snapshot for exact prefix rollback

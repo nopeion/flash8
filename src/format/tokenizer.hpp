@@ -6,6 +6,7 @@
 #include "format/gguf.hpp"
 #include "format/json.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,21 @@ struct Tokenizer {
     int32_t mask_id = -1;
     PreTokenizerKind pre_kind = PreTokenizerKind::Qwen2;
     bool ignore_merges = true;
+
+    struct SpecialEntry {
+        std::string tok;
+        int32_t id = -1;
+    };
+    struct SpecialIndex {
+        std::array<uint32_t, 257> offsets{};
+        std::array<uint8_t, 256> has_first{};
+        std::vector<SpecialEntry> entries;
+        int single_first = -1;
+        size_t built_for_size = 0;
+        bool valid = false;
+    };
+    mutable SpecialIndex special_index_;
+    void rebuild_special_index() const;
 
     // Load from a HF tokenizer.json or directly from GGUF metadata.
     static Tokenizer from_json_file(const std::string& path);

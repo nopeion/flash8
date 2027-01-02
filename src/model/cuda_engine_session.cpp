@@ -38,17 +38,17 @@ StateSnapshot Qwen4CudaEngine::save_snapshot() const {
                            impl_->d_idx_raw_tail[sp], tail_floats * sizeof(float),
                            cudaMemcpyDeviceToHost));
     }
+    if (impl_->mtp_ready && impl_->d_last_h_trunk) {
+        const size_t hc_dim = impl_->m.cfg.hc_dim();
+        s.last_h_trunk.resize(hc_dim);
+        CUDA_OK(cudaMemcpy(s.last_h_trunk.data(), impl_->d_last_h_trunk,
+                           hc_dim * sizeof(float), cudaMemcpyDeviceToHost));
+    }
     return s;
 }
 
 void Qwen4CudaEngine::restore_snapshot(const StateSnapshot& s) {
-    impl_->pos = s.pos;
-    impl_->mtp_kv_count = 0;  // MTP KV will re-warm cleanly on next suffix/turn!
-    impl_->kv_direct_mirrored = s.kv_direct_mirrored;
-    impl_->token_history = s.tokens;
-    impl_->rebuild_shortlist_from_history();
-    impl_->ngram_reset();
-    for (int i = 0; i < 4; i++) impl_->ple_prev[i] = s.ple_prev[i];
+    const bool was_mirrored = impl_->kv_direct_mirrored;
     const size_t n_lin = impl_->d_gdn_conv.size();
     for (size_t i = 0; i < n_lin; i++) {
         CUDA_OK(cudaMemcpyAsync(impl_->d_gdn_conv[i],
@@ -75,8 +75,31 @@ void Qwen4CudaEngine::restore_snapshot(const StateSnapshot& s) {
                                     cudaMemcpyHostToDevice, impl_->stream));
         }
     }
-    impl_->reset_kv_cache_tags();
+    if (impl_->mtp_ready && impl_->d_last_h_trunk) {
+        const size_t hc_dim = impl_->m.cfg.hc_dim();
+        if (s.last_h_trunk.size() == hc_dim) {
+            CUDA_OK(cudaMemcpyAsync(impl_->d_last_h_trunk, s.last_h_trunk.data(),
+                                    hc_dim * sizeof(float), cudaMemcpyHostToDevice,
+                                    impl_->stream));
+        } else {
+            CUDA_OK(cudaMemsetAsync(impl_->d_last_h_trunk, 0,
+                                    hc_dim * sizeof(float), impl_->stream));
+        }
+    }
+    if (was_mirrored && !s.kv_direct_mirrored &&
+        s.pos > 0u && s.pos <= impl_->gpu_kv_cap) {
+        impl_->restore_direct_kv_from_ram(s.pos);
+    } else {
+        impl_->kv_direct_mirrored = s.kv_direct_mirrored;
+        impl_->reset_kv_cache_tags();
+    }
     CUDA_OK(cudaStreamSynchronize(impl_->stream));
+    impl_->pos = s.pos;
+    impl_->mtp_kv_count = 0;  // MTP KV will re-warm cleanly on next suffix/turn!
+    impl_->token_history = s.tokens;
+    impl_->rebuild_shortlist_from_history();
+    impl_->ngram_reset();
+    for (int i = 0; i < 4; i++) impl_->ple_prev[i] = s.ple_prev[i];
 }
 
 namespace {
@@ -98,6 +121,53 @@ struct SessionFileHeader {
     int32_t ple_prev[4];
 };
 static constexpr uint32_t kSessionMagic = 0x31533846u;  // "F8S1"
+static constexpr uint32_t kSessionFlagLastH = 1u;
+
+struct SessionFileCloser {
+    FILE* f = nullptr;
+    ~SessionFileCloser() {
+        if (f) std::fclose(f);
+    }
+    bool close_checked() {
+        if (!f) return true;
+        FILE* tmp = f;
+        f = nullptr;
+        return std::fclose(tmp) == 0;
+    }
+};
+
+bool compute_qwen4_session_expected_bytes(const SessionFileHeader& hdr,
+                                          uint32_t hc_dim,
+                                          uint64_t& out_bytes) {
+    uint64_t total = sizeof(SessionFileHeader);
+    auto add_mul = [&](uint64_t a, uint64_t b) -> bool {
+        if (a != 0u && b > UINT64_MAX / a) return false;
+        const uint64_t p = a * b;
+        if (p > UINT64_MAX - total) return false;
+        total += p;
+        return true;
+    };
+    if (!add_mul(hdr.pos, sizeof(int32_t))) return false;
+    if (hdr.n_lin > 0u) {
+        if (!add_mul(uint64_t(hdr.n_lin) * hdr.gdn_conv_floats, sizeof(float))) return false;
+        if (!add_mul(uint64_t(hdr.n_lin) * hdr.gdn_S_floats, sizeof(float))) return false;
+    }
+    if (hdr.ple_conv_floats > 0u) {
+        if (!add_mul(hdr.ple_conv_floats, sizeof(float))) return false;
+    }
+    if (hdr.n_sparse > 0u) {
+        if (!add_mul(uint64_t(hdr.n_sparse) * hdr.tail_floats, sizeof(float))) return false;
+        if (hdr.n_pools > 0u) {
+            if (!add_mul(uint64_t(hdr.n_sparse) * hdr.n_pools, hdr.idx_pool_row_bytes)) return false;
+        }
+        if (!add_mul(uint64_t(hdr.n_sparse) * 2u * hdr.pos, hdr.kv_row_bytes)) return false;
+    }
+    if ((hdr.reserved & kSessionFlagLastH) != 0u) {
+        if (!add_mul(hc_dim, sizeof(float))) return false;
+    }
+    out_bytes = total;
+    return true;
+}
 }  // namespace
 
 bool Qwen4CudaEngine::save_full_session(const std::string& file_path) const {
@@ -105,6 +175,7 @@ bool Qwen4CudaEngine::save_full_session(const std::string& file_path) const {
     if (cur_pos == 0 || impl_->token_history.size() != cur_pos) return false;
     FILE* f = std::fopen(file_path.c_str(), "wb");
     if (!f) return false;
+    SessionFileCloser closer{f};
     std::vector<char> io_buf(1u << 20);
     std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
 
@@ -114,6 +185,7 @@ bool Qwen4CudaEngine::save_full_session(const std::string& file_path) const {
     const uint32_t pool_sz = impl_->m.cfg.sparse.indexer_compress;
     const uint32_t n_pools = cur_pos / pool_sz;
     const uint32_t tail_floats = pool_sz * impl_->m.cfg.sparse.indexer_head_dim;
+    const bool has_last_h = (impl_->mtp_ready && impl_->d_last_h_trunk != nullptr);
 
     SessionFileHeader hdr{};
     hdr.magic = kSessionMagic;
@@ -129,6 +201,7 @@ bool Qwen4CudaEngine::save_full_session(const std::string& file_path) const {
     hdr.ple_conv_floats = impl_->d_ple_conv ? uint32_t(impl_->ple_conv_floats) : 0u;
     hdr.tail_floats = tail_floats;
     hdr.kv_direct_mirrored = impl_->kv_direct_mirrored ? 1u : 0u;
+    hdr.reserved = has_last_h ? kSessionFlagLastH : 0u;
     for (int i = 0; i < 4; i++) hdr.ple_prev[i] = impl_->ple_prev[i];
 
     auto write_all = [&](const void* ptr, size_t bytes) -> bool {
@@ -209,35 +282,65 @@ bool Qwen4CudaEngine::save_full_session(const std::string& file_path) const {
         }
     }
 
-    std::fclose(f);
-    return ok;
+    if (ok && has_last_h) {
+        ok = dump_dev(impl_->d_last_h_trunk, size_t(impl_->m.cfg.hc_dim()) * sizeof(float));
+    }
+
+    const bool closed_ok = closer.close_checked();
+    return ok && closed_ok;
 }
 
 bool Qwen4CudaEngine::restore_full_session(const std::string& file_path) {
     FILE* f = std::fopen(file_path.c_str(), "rb");
     if (!f) return false;
+    SessionFileCloser closer{f};
     std::vector<char> io_buf(1u << 20);
     std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) return false;
+    const __int64 file_len = _ftelli64(f);
+    if (file_len < __int64(sizeof(SessionFileHeader)) || _fseeki64(f, 0, SEEK_SET) != 0) return false;
+    const uint64_t total_file_bytes = static_cast<uint64_t>(file_len);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) return false;
+    const off_t file_len = ftello(f);
+    if (file_len < off_t(sizeof(SessionFileHeader)) || fseeko(f, 0, SEEK_SET) != 0) return false;
+    const uint64_t total_file_bytes = static_cast<uint64_t>(file_len);
+#endif
 
     auto read_all = [&](void* ptr, size_t bytes) -> bool {
         return bytes == 0 || std::fread(ptr, 1, bytes, f) == bytes;
     };
 
     SessionFileHeader hdr{};
-    if (!read_all(&hdr, sizeof(hdr))) { std::fclose(f); return false; }
+    if (!read_all(&hdr, sizeof(hdr))) return false;
     const uint32_t pool_sz = impl_->m.cfg.sparse.indexer_compress;
     const uint32_t tail_floats = pool_sz * impl_->m.cfg.sparse.indexer_head_dim;
+    const uint32_t expected_ple = impl_->d_ple_conv ? uint32_t(impl_->ple_conv_floats) : 0u;
+    uint64_t expected_bytes = 0u;
     if (hdr.magic != kSessionMagic || hdr.version != 1 ||
+        (hdr.reserved & ~kSessionFlagLastH) != 0u ||
         hdr.pos == 0 || hdr.pos >= impl_->ecfg.max_ctx ||
         hdr.n_lin != impl_->d_gdn_conv.size() ||
         hdr.n_sparse != impl_->n_sparse ||
+        hdr.n_pools != (hdr.pos / pool_sz) ||
+        hdr.n_pools > impl_->max_pools ||
         hdr.kv_row_bytes != impl_->kv_row_bytes ||
         hdr.idx_pool_row_bytes != impl_->idx_pool_row_bytes ||
         hdr.gdn_conv_floats != impl_->gdn_conv_floats ||
         hdr.gdn_S_floats != impl_->gdn_S_floats ||
-        hdr.tail_floats != tail_floats) {
-        std::fclose(f);
+        hdr.ple_conv_floats != expected_ple ||
+        hdr.tail_floats != tail_floats ||
+        !compute_qwen4_session_expected_bytes(hdr, impl_->m.cfg.hc_dim(), expected_bytes) ||
+        total_file_bytes != expected_bytes) {
         return false;
+    }
+
+    std::vector<int32_t> toks(hdr.pos);
+    if (!read_all(toks.data(), size_t(hdr.pos) * sizeof(int32_t))) return false;
+    for (int32_t tid : toks) {
+        if (tid < 0 || uint32_t(tid) >= impl_->m.cfg.vocab) return false;
     }
 
     impl_->flush_pending_promotes();
@@ -259,8 +362,7 @@ bool Qwen4CudaEngine::restore_full_session(const std::string& file_path) {
         return true;
     };
 
-    std::vector<int32_t> toks(hdr.pos);
-    bool ok = read_all(toks.data(), size_t(hdr.pos) * sizeof(int32_t));
+    bool ok = true;
 
     if (ok && hdr.n_lin > 0) {
         for (uint32_t i = 0; i < hdr.n_lin && ok; i++) {
@@ -332,8 +434,25 @@ bool Qwen4CudaEngine::restore_full_session(const std::string& file_path) {
         }
     }
 
-    std::fclose(f);
-    if (!ok) return false;
+    if (ok && (hdr.reserved & kSessionFlagLastH) != 0u) {
+        const size_t lh_bytes = size_t(impl_->m.cfg.hc_dim()) * sizeof(float);
+        if (impl_->mtp_ready && impl_->d_last_h_trunk) {
+            ok = load_dev(impl_->d_last_h_trunk, lh_bytes);
+        } else {
+            std::vector<uint8_t> skip(lh_bytes);
+            ok = read_all(skip.data(), lh_bytes);
+        }
+    } else if (ok && impl_->mtp_ready && impl_->d_last_h_trunk) {
+        CUDA_OK(cudaMemsetAsync(impl_->d_last_h_trunk, 0,
+                                size_t(impl_->m.cfg.hc_dim()) * sizeof(float),
+                                impl_->stream));
+    }
+
+    closer.close_checked();
+    if (!ok) {
+        impl_->reset_state();
+        return false;
+    }
 
     impl_->pos = hdr.pos;
     impl_->mtp_kv_count = 0;
@@ -374,6 +493,9 @@ size_t Qwen4CudaEngine::estimate_full_session_bytes() const {
         }
         total += n_sp * 2u * size_t(cur_pos) * impl_->kv_row_bytes;
     }
+    if (impl_->mtp_ready && impl_->d_last_h_trunk) {
+        total += size_t(impl_->m.cfg.hc_dim()) * sizeof(float);
+    }
     return total;
 }
 
@@ -388,6 +510,7 @@ bool Qwen4CudaEngine::save_full_session_mem(std::vector<uint8_t>& out_buf) const
     const uint32_t pool_sz = impl_->m.cfg.sparse.indexer_compress;
     const uint32_t n_pools = cur_pos / pool_sz;
     const uint32_t tail_floats = pool_sz * impl_->m.cfg.sparse.indexer_head_dim;
+    const bool has_last_h = (impl_->mtp_ready && impl_->d_last_h_trunk != nullptr);
 
     SessionFileHeader hdr{};
     hdr.magic = kSessionMagic;
@@ -403,6 +526,7 @@ bool Qwen4CudaEngine::save_full_session_mem(std::vector<uint8_t>& out_buf) const
     hdr.ple_conv_floats = impl_->d_ple_conv ? uint32_t(impl_->ple_conv_floats) : 0u;
     hdr.tail_floats = tail_floats;
     hdr.kv_direct_mirrored = impl_->kv_direct_mirrored ? 1u : 0u;
+    hdr.reserved = has_last_h ? kSessionFlagLastH : 0u;
     for (int i = 0; i < 4; i++) hdr.ple_prev[i] = impl_->ple_prev[i];
 
     const size_t total = estimate_full_session_bytes();
@@ -480,6 +604,9 @@ bool Qwen4CudaEngine::save_full_session_mem(std::vector<uint8_t>& out_buf) const
             }
         }
     }
+    if (ok && has_last_h) {
+        ok = dump_dev_mem(impl_->d_last_h_trunk, size_t(impl_->m.cfg.hc_dim()) * sizeof(float));
+    }
     return ok && (off == total);
 }
 
@@ -489,43 +616,25 @@ bool Qwen4CudaEngine::restore_full_session_mem(const std::vector<uint8_t>& in_bu
     std::memcpy(&hdr, in_buf.data(), sizeof(hdr));
     const uint32_t pool_sz = impl_->m.cfg.sparse.indexer_compress;
     const uint32_t tail_floats = pool_sz * impl_->m.cfg.sparse.indexer_head_dim;
+    const uint32_t expected_ple = impl_->d_ple_conv ? uint32_t(impl_->ple_conv_floats) : 0u;
+    uint64_t expected_u64 = 0u;
     if (hdr.magic != kSessionMagic || hdr.version != 1 ||
+        (hdr.reserved & ~kSessionFlagLastH) != 0u ||
         hdr.pos == 0u || hdr.pos >= impl_->ecfg.max_ctx ||
         hdr.n_lin != impl_->d_gdn_conv.size() ||
         hdr.n_sparse != impl_->n_sparse ||
         hdr.n_pools != (hdr.pos / pool_sz) ||
+        hdr.n_pools > impl_->max_pools ||
         hdr.kv_row_bytes != impl_->kv_row_bytes ||
         hdr.idx_pool_row_bytes != impl_->idx_pool_row_bytes ||
         hdr.gdn_conv_floats != impl_->gdn_conv_floats ||
         hdr.gdn_S_floats != impl_->gdn_S_floats ||
+        hdr.ple_conv_floats != expected_ple ||
         hdr.tail_floats != tail_floats ||
-        (hdr.ple_conv_floats > 0u &&
-         (!impl_->d_ple_conv || hdr.ple_conv_floats != impl_->ple_conv_floats))) {
+        !compute_qwen4_session_expected_bytes(hdr, impl_->m.cfg.hc_dim(), expected_u64) ||
+        uint64_t(in_buf.size()) != expected_u64) {
         return false;
     }
-
-    size_t expected = sizeof(SessionFileHeader);
-    expected += size_t(hdr.pos) * sizeof(int32_t);
-    if (hdr.n_lin > 0u) {
-        expected += size_t(hdr.n_lin) * impl_->gdn_conv_floats * sizeof(float);
-        expected += size_t(hdr.n_lin) * impl_->gdn_S_floats * sizeof(float);
-    }
-    if (hdr.ple_conv_floats > 0u) {
-        expected += size_t(hdr.ple_conv_floats) * sizeof(float);
-    }
-    if (hdr.n_sparse > 0u) {
-        expected += size_t(hdr.n_sparse) * size_t(tail_floats) * sizeof(float);
-        if (hdr.n_pools > 0u) {
-            expected += size_t(hdr.n_sparse) * size_t(hdr.n_pools) * impl_->idx_pool_row_bytes;
-        }
-        expected += size_t(hdr.n_sparse) * 2u * size_t(hdr.pos) * impl_->kv_row_bytes;
-    }
-    if (in_buf.size() < expected) return false;
-
-    impl_->flush_pending_promotes();
-    CUDA_OK(cudaStreamSynchronize(impl_->stream));
-    CUDA_OK(cudaStreamSynchronize(impl_->copy_stream));
-    std::fill(impl_->layer_prom_pending.begin(), impl_->layer_prom_pending.end(), false);
 
     const uint8_t* src = in_buf.data();
     size_t off = sizeof(SessionFileHeader);
@@ -545,7 +654,17 @@ bool Qwen4CudaEngine::restore_full_session_mem(const std::vector<uint8_t>& in_bu
     };
 
     std::vector<int32_t> toks(hdr.pos);
-    bool ok = read_mem(toks.data(), size_t(hdr.pos) * sizeof(int32_t));
+    if (!read_mem(toks.data(), size_t(hdr.pos) * sizeof(int32_t))) return false;
+    for (int32_t tid : toks) {
+        if (tid < 0 || uint32_t(tid) >= impl_->m.cfg.vocab) return false;
+    }
+
+    impl_->flush_pending_promotes();
+    CUDA_OK(cudaStreamSynchronize(impl_->stream));
+    CUDA_OK(cudaStreamSynchronize(impl_->copy_stream));
+    std::fill(impl_->layer_prom_pending.begin(), impl_->layer_prom_pending.end(), false);
+
+    bool ok = true;
 
     if (ok && hdr.n_lin > 0u) {
         for (uint32_t i = 0; i < hdr.n_lin && ok; i++) {
@@ -613,7 +732,24 @@ bool Qwen4CudaEngine::restore_full_session_mem(const std::vector<uint8_t>& in_bu
             }
         }
     }
-    if (!ok) return false;
+    if (ok && (hdr.reserved & kSessionFlagLastH) != 0u) {
+        const size_t lh_bytes = size_t(impl_->m.cfg.hc_dim()) * sizeof(float);
+        if (impl_->mtp_ready && impl_->d_last_h_trunk) {
+            ok = load_dev_mem(impl_->d_last_h_trunk, lh_bytes);
+        } else if (lh_bytes <= in_buf.size() - off) {
+            off += lh_bytes;
+        } else {
+            ok = false;
+        }
+    } else if (ok && impl_->mtp_ready && impl_->d_last_h_trunk) {
+        CUDA_OK(cudaMemsetAsync(impl_->d_last_h_trunk, 0,
+                                size_t(impl_->m.cfg.hc_dim()) * sizeof(float),
+                                impl_->stream));
+    }
+    if (!ok) {
+        impl_->reset_state();
+        return false;
+    }
 
     impl_->pos = hdr.pos;
     impl_->mtp_kv_count = 0;
@@ -844,6 +980,7 @@ void Qwen4CudaEngine::populate_synthetic_context(uint32_t target_pos) {
         cu::quantize_row_q8_0_cpu(ftmp.data(), q8_buf.data() + size_t(p) * impl_->idx_pool_row_bytes, idx_dim);
     }
     const size_t page_bytes = size_t(Impl::kKvPageTokens) * impl_->kv_row_bytes;
+    const bool direct_mode = (target_pos <= impl_->gpu_kv_cap);
     for (uint32_t sp = 0; sp < impl_->n_sparse; sp++) {
         if (target_pos > 0) {
             impl_->ensure_kv_pages_mapped(sp, target_pos - 1);
@@ -856,6 +993,11 @@ void Qwen4CudaEngine::populate_synthetic_context(uint32_t target_pos) {
                     std::memset(impl_->ram_v_host_pages[sp][pg], 0x11, page_bytes);
                 }
             }
+            if (direct_mode) {
+                const size_t direct_bytes = size_t(target_pos) * impl_->kv_row_bytes;
+                CUDA_OK(cudaMemset(impl_->d_k_direct_q8[sp], 0x11, direct_bytes));
+                CUDA_OK(cudaMemset(impl_->d_v_direct_q8[sp], 0x11, direct_bytes));
+            }
         }
         if (n_pools > 0) {
             CUDA_OK(cudaMemcpy(impl_->d_idx_pool_q8[sp], q8_buf.data(),
@@ -863,7 +1005,7 @@ void Qwen4CudaEngine::populate_synthetic_context(uint32_t target_pos) {
         }
     }
     impl_->pos = target_pos;
-    impl_->kv_direct_mirrored = true;
+    impl_->kv_direct_mirrored = !direct_mode;
     impl_->reset_kv_cache_tags();
     CUDA_OK(cudaStreamSynchronize(impl_->stream));
     impl_->token_history.assign(target_pos, 220);

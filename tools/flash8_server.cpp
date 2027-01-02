@@ -194,11 +194,7 @@ int main(int argc, char** argv) {
         printf("[flash8] loading %s ...\n", model_path.c_str());
         fflush(stdout);
 
-        std::string arch;
-        {
-            GgufFile probe(model_path);
-            arch = probe.arch();
-        }
+        const std::string arch = probe_gguf_arch(model_path);
 
         if (arch == "muse-glimmer") {
             if (!alias_set) scfg.model_alias = "muse-glimmer-1.5-30b";

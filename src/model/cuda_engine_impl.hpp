@@ -451,33 +451,26 @@ struct Qwen4CudaEngine::Impl {
     int32_t* h_topk64_ids = nullptr; // pinned [kMaxLogitsBatch * 64]
     uint32_t post_prefill_warm_steps = 0;
 
-    // Grouped WMMA GPU MoE metadata (VRAM hits, B >= 16)
-    size_t* d_wmma_slot_off = nullptr;
-    size_t* h_wmma_slot_off = nullptr;
-    cu::MoeWmmaTile* d_wmma_tiles = nullptr;
-    cu::MoeWmmaTile* h_wmma_tiles = nullptr;
-    uint32_t* d_wmma_toks = nullptr;
-    uint32_t* h_wmma_toks = nullptr;
-    float* d_wmma_w = nullptr;
-    float* h_wmma_w = nullptr;
+    // Grouped WMMA GPU MoE metadata (VRAM hits, B >= 16) - single coalesced H2D blob!
+    uint8_t* d_wmma_meta = nullptr;
+    uint8_t* h_wmma_meta = nullptr;
+    size_t wmma_meta_cap = 0;
     std::vector<uint16_t> hit_slot_buf;
 
-    // Double-buffered PCIe heavy-cold-expert WMMA offload (prefill B >= 64)
-    static constexpr uint32_t kOffloadExps = 2;
+    // Triple-buffered PCIe heavy-cold-expert WMMA offload (prefill B >= 64)
+    static constexpr uint32_t kOffloadBufs = 3;
+    static constexpr uint32_t kOffloadExps = 4;
+    static constexpr uint32_t kOffloadMaxTiles = 512u;
     bool prefill_offload_auto = true;
     uint32_t prefill_offload_min = 12;
-    uint8_t* d_offload_buf[2] = {nullptr, nullptr};
-    uint8_t* h_offload_buf[2] = {nullptr, nullptr};
-    size_t* d_off_slot_off[2] = {nullptr, nullptr};
-    size_t* h_off_slot_off[2] = {nullptr, nullptr};
-    cu::MoeWmmaTile* d_off_tiles[2] = {nullptr, nullptr};
-    cu::MoeWmmaTile* h_off_tiles[2] = {nullptr, nullptr};
-    uint32_t* d_off_toks[2] = {nullptr, nullptr};
-    uint32_t* h_off_toks[2] = {nullptr, nullptr};
-    float* d_off_w[2] = {nullptr, nullptr};
-    float* h_off_w[2] = {nullptr, nullptr};
-    cudaEvent_t offload_copy_ev[2] = {nullptr, nullptr};
-    cudaEvent_t offload_comp_ev[2] = {nullptr, nullptr};
+    uint8_t* d_offload_buf[kOffloadBufs] = {};
+    uint8_t* h_offload_buf[kOffloadBufs] = {};
+    uint8_t* d_off_meta[kOffloadBufs] = {};
+    uint8_t* h_off_meta[kOffloadBufs] = {};
+    size_t off_meta_cap = 0;
+    cudaEvent_t offload_copy_ev[kOffloadBufs] = {};
+    cudaEvent_t offload_comp_ev[kOffloadBufs] = {};
+    uint32_t offload_ring_idx_ = 0u;
     std::vector<uint32_t> offload_eids_buf;
     std::vector<uint32_t> offload_cnt_buf;
     std::vector<uint32_t> offload_off_buf;
@@ -521,7 +514,7 @@ struct Qwen4CudaEngine::Impl {
     uint32_t* h_step_pos = nullptr;
     uint32_t* d_mtp_meta = nullptr;  // [4]: {tok_id, rope_pos, kv_slot, kv_nsel}
     uint32_t* h_mtp_meta = nullptr;
-    static constexpr uint32_t kPromoteRing = 8;
+    static constexpr uint32_t kPromoteRing = 16;
     uint8_t* h_promote_ring[kPromoteRing] = {};
     cudaEvent_t promote_ev[kPromoteRing] = {};
     uint32_t promote_ring_idx = 0;
@@ -599,14 +592,16 @@ struct Qwen4CudaEngine::Impl {
     std::vector<float*> d_idx_tail_snaps;    // [n_sparse] contiguous [kMaxSpecDepth * pool_sz * idx_dim]
     int32_t ple_prev_snap[kMaxSpecDepth][4] = {};
 
-    // Hybrid CPU + PCIe miss split staging pool (8 GB hybrid GPUs only, Basalt rule)
-    static constexpr uint32_t kPcieMissSlots = 6u;
-    uint8_t* d_pcie_miss_pool = nullptr;
-    uint8_t* h_pcie_miss_stage = nullptr;
-    cudaEvent_t ev_pcie_miss = nullptr;
-    cudaEvent_t ev_pcie_miss_done = nullptr;
-    bool pcie_miss_pending = false;
-    bool pcie_miss_done_pending = false;
+    // Hybrid CPU + PCIe miss split double-buffered staging pool (8 GB hybrid GPUs only)
+    static constexpr uint32_t kPcieMissBufs = 2u;
+    static constexpr uint32_t kPcieMissSlots = 4u;
+    uint8_t* d_pcie_miss_pool[kPcieMissBufs] = {};
+    uint8_t* h_pcie_miss_stage[kPcieMissBufs] = {};
+    cudaEvent_t ev_pcie_miss[kPcieMissBufs] = {};
+    cudaEvent_t ev_pcie_miss_done[kPcieMissBufs] = {};
+    bool pcie_miss_pending[kPcieMissBufs] = {};
+    bool pcie_miss_done_pending[kPcieMissBufs] = {};
+    uint32_t pcie_miss_buf_idx = 0u;
     bool use_pcie_split = false;
     size_t max_pcie_exp_bytes = 0;
 
@@ -672,9 +667,26 @@ struct Qwen4CudaEngine::Impl {
         CUDA_OK(cudaStreamSynchronize(copy_stream));
         cudaGraph_t gr = nullptr;
         CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        struct CaptureGuard {
+            cudaStream_t st;
+            bool active = true;
+            ~CaptureGuard() {
+                if (active) {
+                    cudaGraph_t aborted = nullptr;
+                    (void)cudaStreamEndCapture(st, &aborted);
+                    if (aborted) (void)cudaGraphDestroy(aborted);
+                }
+            }
+        } guard{stream, true};
         emit_ops();
+        guard.active = false;
         CUDA_OK(cudaStreamEndCapture(stream, &gr));
-        CUDA_OK(cudaGraphInstantiate(&slot, gr, 0));
+        try {
+            CUDA_OK(cudaGraphInstantiate(&slot, gr, 0));
+        } catch (...) {
+            if (gr) (void)cudaGraphDestroy(gr);
+            throw;
+        }
         CUDA_OK(cudaGraphDestroy(gr));
         all_graphs.push_back(slot);
         CUDA_OK(cudaGraphLaunch(slot, stream));
@@ -798,6 +810,9 @@ struct Qwen4CudaEngine::Impl {
 
     void reset_kv_cache_tags();
 
+    void pack_experts_to_pinned(uint8_t* dst_base, const uint32_t* eids, uint32_t n_exps,
+                                const Qwen4BlockWeights& b, const DeviceBlock& db);
+
     void defer_promote_expert(uint32_t il, uint32_t eid, uint32_t slot, bool is_mtp);
 
     void flush_pending_promotes();
@@ -817,6 +832,8 @@ struct Qwen4CudaEngine::Impl {
     // One-time bulk copy of direct GPU KV (0..pos-1) into Zero-Copy Mapped 256K RAM when sequence
     // crosses gpu_kv_cap (~2056 tokens). Eliminates ALL per-token D2H syncs on short ctx!
     void mirror_direct_kv_to_ram();
+
+    void restore_direct_kv_from_ram(uint32_t n_toks);
 
     void run_hc_mix(const DeviceHc& hc, const float* d_streams, float* d_mixed, float* d_inj);
 

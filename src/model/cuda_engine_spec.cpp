@@ -165,6 +165,11 @@ void Qwen4CudaEngine::Impl::rollback_to_snap(uint32_t snap_idx, uint32_t target_
     }
     pos = target_pos;
     if (token_history.size() > target_pos) token_history.resize(target_pos);
+    const uint32_t max_k_pools = cfg.sparse.indexer_top_k / cfg.sparse.indexer_compress;
+    if (kv_direct_mirrored && target_pos <= gpu_kv_cap &&
+        (target_pos / cfg.sparse.indexer_compress) <= max_k_pools) {
+        restore_direct_kv_from_ram(target_pos);
+    }
 }
 
 

@@ -72,7 +72,7 @@ static inline float dot_iq4_xs_q8_k(const BlockIq4Xs* __restrict b, const BlockQ
             __m256i w1 = _mm256_permute2x128_si256(lo, hi, 0x31);
             __m512i w64 = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
             __m512i x64 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xq));
-            __m512i p32 = _mm512_dpbusd_epi32(zero, w64, x64);
+            __m512i p32 = dpbusd_epi32_compat(zero, w64, x64);
             __m512i scv = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(ls0)),
                                              _mm256_set1_epi32(ls1), 1);
             sum_acc = _mm512_add_epi32(sum_acc, _mm512_mullo_epi32(p32, scv));
@@ -386,7 +386,7 @@ static inline void dot4_iq4_xs_q8_k(const uint8_t* __restrict base, size_t row_b
                 __m512i w64 = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
                 __m512i scv = _mm512_inserti64x4(
                     _mm512_castsi256_si512(_mm256_set1_epi32(ls0)), _mm256_set1_epi32(ls1), 1);
-                acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w64, xs[g]), scv));
+                acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, w64, xs[g]), scv));
             }
             vsc_o = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sc16));
             return acc;

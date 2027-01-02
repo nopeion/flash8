@@ -1152,24 +1152,43 @@ inline size_t muse_find_tag_end(const std::string& s, size_t start) {
 
 inline std::string muse_find_attr(const std::string& open_tag, const char* attr_name) {
     const size_t alen = std::strlen(attr_name);
-    size_t pos = 0;
-    while (pos < open_tag.size()) {
-        const size_t hit = open_tag.find(attr_name, pos);
-        if (hit == std::string::npos) return {};
-        const bool boundary_before = (hit > 0 && muse_is_ascii_ws(open_tag[hit - 1]));
-        size_t cur = hit + alen;
-        while (cur < open_tag.size() && muse_is_ascii_ws(open_tag[cur])) cur++;
-        if (boundary_before && cur < open_tag.size() && open_tag[cur] == '=') {
-            cur++;
-            while (cur < open_tag.size() && muse_is_ascii_ws(open_tag[cur])) cur++;
-            if (cur < open_tag.size() && (open_tag[cur] == '"' || open_tag[cur] == '\'')) {
-                const char q = open_tag[cur++];
-                const size_t qend = open_tag.find(q, cur);
-                if (qend == std::string::npos) return {};
-                return muse_unescape_attr(open_tag.substr(cur, qend - cur));
+    const size_t n = open_tag.size();
+    size_t i = 0;
+    // Skip leading '<tagname'
+    while (i < n && open_tag[i] != '<') i++;
+    if (i < n && open_tag[i] == '<') i++;
+    while (i < n && !muse_is_ascii_ws(open_tag[i]) && open_tag[i] != '>' && open_tag[i] != '/') i++;
+
+    while (i < n) {
+        while (i < n && muse_is_ascii_ws(open_tag[i])) i++;
+        if (i >= n || open_tag[i] == '>' || open_tag[i] == '/') break;
+        const size_t name_start = i;
+        while (i < n && !muse_is_ascii_ws(open_tag[i]) && open_tag[i] != '=' &&
+               open_tag[i] != '>' && open_tag[i] != '/') {
+            i++;
+        }
+        const size_t name_len = i - name_start;
+        while (i < n && muse_is_ascii_ws(open_tag[i])) i++;
+        if (i < n && open_tag[i] == '=') {
+            i++;
+            while (i < n && muse_is_ascii_ws(open_tag[i])) i++;
+            std::string val;
+            if (i < n && (open_tag[i] == '"' || open_tag[i] == '\'')) {
+                const char q = open_tag[i++];
+                const size_t val_start = i;
+                while (i < n && open_tag[i] != q) i++;
+                if (i >= n) return {};
+                val = open_tag.substr(val_start, i - val_start);
+                i++;  // consume closing quote
+            } else {
+                const size_t val_start = i;
+                while (i < n && !muse_is_ascii_ws(open_tag[i]) && open_tag[i] != '>' && open_tag[i] != '/') i++;
+                val = open_tag.substr(val_start, i - val_start);
+            }
+            if (name_len == alen && std::memcmp(open_tag.data() + name_start, attr_name, alen) == 0) {
+                return muse_unescape_attr(val);
             }
         }
-        pos = hit + 1;
     }
     return {};
 }

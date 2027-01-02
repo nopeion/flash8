@@ -757,7 +757,7 @@ int32_t Qwen4CudaEngine::Impl::step_token(int32_t token_id, bool compute_logits,
         // Force Windows WDDM command buffer flush so GPU runs shexp + gpu_moe CONCURRENTLY with CPU MoE!
         if (n_cpu > 0) (void)cudaStreamQuery(stream);
 
-        // Compute CPU-miss experts across 8 AVX-512 cores IN PARALLEL with GPU!
+        // Compute CPU-miss experts across AVX-512 cores IN PARALLEL with GPU!
         if (n_cpu > 0) {
             Timer t_cm;
             moe_cpu_experts_fused(cpu_ids, cpu_w, n_cpu,
@@ -781,33 +781,47 @@ int32_t Qwen4CudaEngine::Impl::step_token(int32_t token_id, bool compute_logits,
             // Deferred async copy_stream promotion (0 ms critical path, never evicts hit slots!)
             Timer t_pr;
             if (ecfg.enable_dynamic_cache && mc.n_slots > 0) {
-                const uint32_t lim = (mc.next_free_slot < mc.n_slots) ? 40u : ecfg.max_promotions_per_tok;
-                for (uint32_t ci = 0; ci < n_cpu && promotions_this_tok < lim; ci++) {
-                    uint32_t eid = cpu_ids[ci];
-                    if (mc.next_free_slot < mc.n_slots) {
-                        const uint32_t sl = mc.next_free_slot++;
-                        if (sl < 256u) slot_hit_now[sl] = 1u;
-                        defer_promote_expert(il, eid, sl, false);
-                        st.moe_promotions++;
-                        promotions_this_tok++;
-                    } else if (mc.freq[eid] >= 2) {
-                        // Find coldest non-hit slot in this layer
-                        uint32_t min_f = mc.freq[eid];
-                        int32_t victim = -1;
-                        for (uint32_t sl = 0; sl < mc.n_slots; sl++) {
-                            if (sl < 256u && slot_hit_now[sl]) continue;
-                            int32_t ce = mc.slot_to_expert[sl];
-                            if (ce >= 0 && mc.freq[ce] < min_f) {
-                                min_f = mc.freq[ce];
-                                victim = int32_t(sl);
-                                if (min_f <= 1) break;
-                            }
-                        }
-                        if (victim >= 0) {
-                            if (uint32_t(victim) < 256u) slot_hit_now[victim] = 1u;
-                            defer_promote_expert(il, eid, uint32_t(victim), false);
+                const bool filling = (mc.next_free_slot < mc.n_slots);
+                const uint32_t lim = filling ? 40u : ecfg.max_promotions_per_tok;
+                if (promotions_this_tok < lim) {
+                    uint32_t ord[kMaxActiveExperts];
+                    for (uint32_t ci = 0; ci < n_cpu; ci++) ord[ci] = cpu_ids[ci];
+                    if (!filling && n_cpu > 1u) {
+                        std::sort(ord, ord + n_cpu, [&](uint32_t a, uint32_t c) {
+                            return mc.freq[a] > mc.freq[c];
+                        });
+                    }
+                    const uint32_t layer_cap = filling ? n_cpu : 1u;
+                    uint32_t layer_proms = 0u;
+                    for (uint32_t ci = 0; ci < n_cpu && layer_proms < layer_cap && promotions_this_tok < lim; ci++) {
+                        const uint32_t eid = ord[ci];
+                        if (mc.next_free_slot < mc.n_slots) {
+                            const uint32_t sl = mc.next_free_slot++;
+                            if (sl < 256u) slot_hit_now[sl] = 1u;
+                            defer_promote_expert(il, eid, sl, false);
                             st.moe_promotions++;
                             promotions_this_tok++;
+                            layer_proms++;
+                        } else if (mc.freq[eid] >= 2) {
+                            // Find coldest non-hit slot in this layer
+                            uint32_t min_f = mc.freq[eid];
+                            int32_t victim = -1;
+                            for (uint32_t sl = 0; sl < mc.n_slots; sl++) {
+                                if (sl < 256u && slot_hit_now[sl]) continue;
+                                int32_t ce = mc.slot_to_expert[sl];
+                                if (ce >= 0 && mc.freq[ce] < min_f) {
+                                    min_f = mc.freq[ce];
+                                    victim = int32_t(sl);
+                                    if (min_f <= 1) break;
+                                }
+                            }
+                            if (victim >= 0) {
+                                if (uint32_t(victim) < 256u) slot_hit_now[victim] = 1u;
+                                defer_promote_expert(il, eid, uint32_t(victim), false);
+                                st.moe_promotions++;
+                                promotions_this_tok++;
+                                layer_proms++;
+                            }
                         }
                     }
                 }

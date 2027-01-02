@@ -1,5 +1,7 @@
 #include "format/json.hpp"
 
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -81,13 +83,21 @@ struct Parser {
                 case 't': out.push_back('\t'); break;
                 case 'u': {
                     uint32_t cp = parse_hex4();
-                    if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end &&
-                        p[0] == '\\' && p[1] == 'u') {
-                        p += 2;
-                        uint32_t lo = parse_hex4();
-                        if (lo >= 0xDC00 && lo <= 0xDFFF)
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        else { utf8_append(out, cp); cp = lo; }
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                            p += 2;
+                            uint32_t lo = parse_hex4();
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            } else {
+                                utf8_append(out, 0xFFFDu);
+                                cp = (lo >= 0xD800 && lo <= 0xDFFF) ? 0xFFFDu : lo;
+                            }
+                        } else {
+                            cp = 0xFFFDu;  // unpaired high surrogate -> U+FFFD
+                        }
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        cp = 0xFFFDu;      // unpaired low surrogate -> U+FFFD
                     }
                     utf8_append(out, cp);
                     break;
@@ -98,7 +108,10 @@ struct Parser {
         return out;
     }
 
-    Value parse_value() {
+    static constexpr int kMaxDepth = 128;
+
+    Value parse_value(int depth = 0) {
+        F8_CHECK(depth < kMaxDepth, "json: nesting depth limit exceeded");
         Value v;
         switch (peek()) {
             case 'n':
@@ -124,7 +137,7 @@ struct Parser {
                 v.kind = Value::Kind::Array;
                 if (consume(']')) return v;
                 while (true) {
-                    v.arr.push_back(parse_value());
+                    v.arr.push_back(parse_value(depth + 1));
                     if (consume(',')) continue;
                     expect(']');
                     break;
@@ -139,31 +152,58 @@ struct Parser {
                     skip_ws();
                     std::string key = parse_string();
                     expect(':');
-                    v.obj.emplace(std::move(key), parse_value());
+                    v.obj[std::move(key)] = parse_value(depth + 1);
                     if (consume(',')) continue;
                     expect('}');
                     break;
                 }
                 return v;
             }
-            default: {  // number
-                bool is_double = false;
-                std::string num;
-                while (p < end && (*p == '-' || *p == '+' || *p == '.' || *p == 'e' ||
-                       *p == 'E' || (*p >= '0' && *p <= '9'))) {
-                    if (*p == '.' || *p == 'e' || *p == 'E') is_double = true;
-                    num.push_back(*p++);
+            default: {  // RFC 8259 number
+                const char* start = p;
+                if (p < end && *p == '-') p++;
+                F8_CHECK(p < end && *p >= '0' && *p <= '9', "json: bad number");
+                if (*p == '0') {
+                    p++;
+                    F8_CHECK(p >= end || !(*p >= '0' && *p <= '9'), "json: leading zero in number");
+                } else {
+                    while (p < end && *p >= '0' && *p <= '9') p++;
                 }
-                F8_CHECK(!num.empty(), "json: bad number");
+                bool is_double = false;
+                if (p < end && *p == '.') {
+                    is_double = true;
+                    p++;
+                    F8_CHECK(p < end && *p >= '0' && *p <= '9', "json: bad fraction");
+                    while (p < end && *p >= '0' && *p <= '9') p++;
+                }
+                if (p < end && (*p == 'e' || *p == 'E')) {
+                    is_double = true;
+                    p++;
+                    if (p < end && (*p == '+' || *p == '-')) p++;
+                    F8_CHECK(p < end && *p >= '0' && *p <= '9', "json: bad exponent");
+                    while (p < end && *p >= '0' && *p <= '9') p++;
+                }
+                std::string num(start, size_t(p - start));
                 char* endp = nullptr;
+                errno = 0;
                 if (is_double) {
                     v.kind = Value::Kind::Double;
                     v.d = std::strtod(num.c_str(), &endp);
+                    F8_CHECK(endp == num.c_str() + num.size() && std::isfinite(v.d),
+                             "json: bad or out-of-range float");
                 } else {
                     v.kind = Value::Kind::Int;
                     v.i = std::strtoll(num.c_str(), &endp, 10);
+                    if (errno == ERANGE) {
+                        errno = 0;
+                        v.kind = Value::Kind::Double;
+                        v.d = std::strtod(num.c_str(), &endp);
+                        F8_CHECK(endp == num.c_str() + num.size() && std::isfinite(v.d),
+                                 "json: integer out of range");
+                    } else {
+                        F8_CHECK(endp == num.c_str() + num.size(), "json: bad number");
+                    }
                 }
-                F8_CHECK(endp == num.c_str() + num.size(), "json: bad number");
                 return v;
             }
         }

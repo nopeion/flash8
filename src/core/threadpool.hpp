@@ -48,17 +48,23 @@ public:
         auto thunk = [](void* ctx, uint32_t tid, uint32_t n) {
             (*static_cast<Fn*>(ctx))(tid, n);
         };
+        const uint32_t need = n_threads_ - 1;
+        struct WaitGuard {
+            std::atomic<uint32_t>& done;
+            uint32_t need;
+            ~WaitGuard() {
+                while (done.load(std::memory_order_acquire) < need) {
+                    cpu_pause();
+                }
+            }
+        } wait_guard{done_count_, need};
+
         task_ctx_ = &fn;
         task_fn_ = thunk;
         done_count_.store(0, std::memory_order_relaxed);
         epoch_.fetch_add(1, std::memory_order_release);
 
         fn(0u, n_threads_);
-
-        const uint32_t need = n_threads_ - 1;
-        while (done_count_.load(std::memory_order_acquire) < need) {
-            cpu_pause();
-        }
     }
 
     // Split [0, total) across threads and invoke fn(begin, end).

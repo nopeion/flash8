@@ -31,6 +31,8 @@ __device__ __forceinline__ float d_pos_inf() {
 }
 
 __device__ __forceinline__ bool d_topk_better(float av, int32_t ai, float bv, int32_t bi) {
+    if (isnan(av)) return false;
+    if (isnan(bv)) return true;
     return (av > bv) || (av == bv && ai < bi);
 }
 
@@ -207,6 +209,7 @@ __global__ void k_dflash_qk_norm_rope_neox(
     const float* __restrict__ d_k_norm,
     uint32_t B,
     uint32_t start_pos,
+    const uint32_t* __restrict__ d_pos_ptr,
     uint32_t n_heads,
     uint32_t n_kv_heads,
     uint32_t head_dim,
@@ -219,7 +222,8 @@ __global__ void k_dflash_qk_norm_rope_neox(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t t = warp_id / tot_h;
     const uint32_t hi = warp_id - t * tot_h;
-    const int32_t pos = int32_t(start_pos + t);
+    const uint32_t base_pos = d_pos_ptr ? *d_pos_ptr : start_pos;
+    const int32_t pos = int32_t(base_pos + t);
 
     float* ptr = nullptr;
     const float* norm_w = nullptr;
@@ -247,14 +251,15 @@ void launch_dflash_qk_norm_rope_neox(
     const float* d_q_norm, const float* d_k_norm,
     uint32_t B, uint32_t start_pos,
     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-    double rope_theta, float rms_eps, cudaStream_t stream) {
+    double rope_theta, float rms_eps, cudaStream_t stream,
+    const uint32_t* d_pos_ptr) {
     const uint32_t tot_h = n_heads + n_kv_heads;
     if (B == 0u || head_dim == 0u || tot_h == 0u) return;
     const uint32_t total = B * tot_h;
     const uint32_t grid = (total + uint32_t(kWarpsPerBlock) - 1u) / uint32_t(kWarpsPerBlock);
     k_dflash_qk_norm_rope_neox<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
         d_q, d_k, d_q_norm, d_k_norm,
-        B, start_pos, n_heads, n_kv_heads, head_dim, rope_theta, rms_eps);
+        B, start_pos, d_pos_ptr, n_heads, n_kv_heads, head_dim, rope_theta, rms_eps);
 }
 
 // ---- 3. DFlash-2 dynamic grouped causal conv1d ------------------------------
@@ -314,11 +319,13 @@ __global__ void k_dflash_attn_noncausal_128(
     const float* __restrict__ d_v_noise,
     float* __restrict__ d_att,
     uint32_t B,
-    uint32_t block_pos0,
+    uint32_t block_pos0_val,
+    const uint32_t* __restrict__ d_pos_ptr,
     uint32_t n_heads,
     uint32_t n_kv_heads,
     uint32_t sliding_window,
     uint32_t ring_cap) {
+    const uint32_t block_pos0 = d_pos_ptr ? *d_pos_ptr : block_pos0_val;
     const uint32_t h = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -381,7 +388,7 @@ __global__ void k_dflash_attn_noncausal_128(
                             o3 = fmaf(alpha, o3, v23.y);
                             l_acc = l_acc * alpha + 1.0f;
                             m = dot;
-                        } else {
+                        } else if (l_acc > 0.0f && !isnan(dot)) {
                             const float w = __expf(dot - m);
                             o0 = fmaf(w, v01.x, o0);
                             o1 = fmaf(w, v01.y, o1);
@@ -420,7 +427,7 @@ __global__ void k_dflash_attn_noncausal_128(
                 o3 = fmaf(alpha, o3, v23.y);
                 l_acc = l_acc * alpha + 1.0f;
                 m = dot;
-            } else {
+            } else if (l_acc > 0.0f && !isnan(dot)) {
                 const float w = __expf(dot - m);
                 o0 = fmaf(w, v01.x, o0);
                 o1 = fmaf(w, v01.y, o1);
@@ -483,12 +490,14 @@ __global__ void k_dflash_attn_noncausal_generic(
     const float* __restrict__ d_v_noise,
     float* __restrict__ d_att,
     uint32_t B,
-    uint32_t block_pos0,
+    uint32_t block_pos0_val,
+    const uint32_t* __restrict__ d_pos_ptr,
     uint32_t n_heads,
     uint32_t n_kv_heads,
     uint32_t head_dim,
     uint32_t sliding_window,
     uint32_t ring_cap) {
+    const uint32_t block_pos0 = d_pos_ptr ? *d_pos_ptr : block_pos0_val;
     extern __shared__ float smem[];
     float* sh_q = smem;
     float* sh_o = smem + head_dim;
@@ -540,7 +549,7 @@ __global__ void k_dflash_attn_noncausal_generic(
                         }
                         l_acc = l_acc * alpha + 1.0f;
                         m = dot;
-                    } else {
+                    } else if (l_acc > 0.0f && !isnan(dot)) {
                         const float w = __expf(dot - m);
                         for (uint32_t d = lane; d < head_dim; d += 32u) {
                             sh_o[d] = fmaf(w, d_half_to_float(__ldg(&d_v_ring_f16[base + d])), sh_o[d]);
@@ -569,7 +578,7 @@ __global__ void k_dflash_attn_noncausal_generic(
                 }
                 l_acc = l_acc * alpha + 1.0f;
                 m = dot;
-            } else {
+            } else if (l_acc > 0.0f && !isnan(dot)) {
                 const float w = __expf(dot - m);
                 for (uint32_t d = lane; d < head_dim; d += 32u) {
                     sh_o[d] = fmaf(w, __ldg(&d_v_noise[base + d]), sh_o[d]);
@@ -592,20 +601,21 @@ void launch_dflash_attn_noncausal(
     const float* d_k_noise, const float* d_v_noise,
     float* d_att, uint32_t B, uint32_t block_pos0,
     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-    uint32_t sliding_window, uint32_t ring_cap, cudaStream_t stream) {
+    uint32_t sliding_window, uint32_t ring_cap, cudaStream_t stream,
+    const uint32_t* d_pos_ptr) {
     if (B == 0u || n_heads == 0u || n_kv_heads == 0u || head_dim == 0u) return;
     const dim3 grid(n_heads, B);
     if (head_dim == 128u) {
         k_dflash_attn_noncausal_128<<<grid, 128, 0, stream>>>(
             d_q, d_k_ring_f16, d_v_ring_f16, d_ring_pos,
             d_k_noise, d_v_noise, d_att,
-            B, block_pos0, n_heads, n_kv_heads, sliding_window, ring_cap);
+            B, block_pos0, d_pos_ptr, n_heads, n_kv_heads, sliding_window, ring_cap);
     } else {
         const size_t smem_bytes = size_t(head_dim) * 2u * sizeof(float);
         k_dflash_attn_noncausal_generic<<<grid, 32, smem_bytes, stream>>>(
             d_q, d_k_ring_f16, d_v_ring_f16, d_ring_pos,
             d_k_noise, d_v_noise, d_att,
-            B, block_pos0, n_heads, n_kv_heads, head_dim, sliding_window, ring_cap);
+            B, block_pos0, d_pos_ptr, n_heads, n_kv_heads, head_dim, sliding_window, ring_cap);
     }
 }
 
@@ -856,7 +866,8 @@ __global__ void k_dflash2_selector_score(
     const int32_t* __restrict__ d_cand_ids,
     const float* __restrict__ d_unary,
     float* __restrict__ d_scores,
-    int32_t anchor_tok,
+    int32_t anchor_tok_val,
+    const int32_t* __restrict__ d_anchor_ptr,
     uint32_t pos0,
     uint32_t vocab,
     uint32_t rank,
@@ -873,6 +884,7 @@ __global__ void k_dflash2_selector_score(
     // Position 0 (block t=1) has a single anchor predecessor; block p=0 writes all top_k rows.
     if (global_pos == 0u && p != 0u) return;
 
+    const int32_t anchor_tok = d_anchor_ptr ? *d_anchor_ptr : anchor_tok_val;
     const int32_t pred_tok = (global_pos == 0u)
         ? anchor_tok
         : __ldg(&d_cand_ids[(size_t(global_pos) - 1u) * top_k + p]);
@@ -951,7 +963,8 @@ void launch_dflash2_selector_lattice(
     uint32_t B, uint32_t vocab, uint32_t rank, uint32_t top_k,
     bool softcap_post, float softcap,
     int32_t* d_cand_ids, float* d_scores,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* d_anchor_ptr) {
     if (B < 2u || vocab == 0u || top_k == 0u || top_k > 64u) return;
 
     ensure_internal_scratch();
@@ -975,8 +988,92 @@ void launch_dflash2_selector_lattice(
         k_dflash2_selector_score<<<g2, 256, 0, stream>>>(
             d_gate, d_selector_prev_bf16, d_selector_next_bf16,
             d_cand_ids, unary_scratch, d_scores,
-            anchor_tok, pos0, vocab, rank, top_k, softcap_post, softcap);
+            anchor_tok, d_anchor_ptr, pos0, vocab, rank, top_k, softcap_post, softcap);
     }
+}
+
+__global__ void k_dflash2_lattice_walk_greedy(
+    const int32_t* __restrict__ d_cand_ids,
+    const float* __restrict__ d_scores,
+    uint32_t n_draft, uint32_t top_k,
+    float p_min, uint32_t vocab,
+    int32_t* __restrict__ d_out_toks) {
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t pred = 0u;
+    uint32_t count = 0u;
+
+    for (uint32_t i = 0u; i < n_draft; ++i) {
+        const float* sc = d_scores + (size_t(i) * top_k + size_t(pred)) * top_k;
+        float bv = d_neg_inf();
+        uint32_t bi = 0u;
+        int has_any = 0;
+
+        if (lane < top_k) {
+            const float v = __ldg(&sc[lane]);
+            if (!isnan(v)) {
+                bv = v;
+                bi = lane;
+                has_any = 1;
+            }
+        }
+        if (lane + 32u < top_k) {
+            const float v = __ldg(&sc[lane + 32u]);
+            if (!isnan(v) && (!has_any || v > bv || (v == bv && (lane + 32u) < bi))) {
+                bv = v;
+                bi = lane + 32u;
+                has_any = 1;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const int o_any = __shfl_xor_sync(0xFFFFFFFFu, has_any, off);
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (o_any && (!has_any || ov > bv || (ov == bv && oi < bi))) {
+                has_any = 1;
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (!has_any) break;
+
+        if (p_min > 0.0f) {
+            float ls = 0.0f;
+            if (lane < top_k) {
+                const float v = __ldg(&sc[lane]);
+                if (!isnan(v)) ls += expf(v - bv);
+            }
+            if (lane + 32u < top_k) {
+                const float v = __ldg(&sc[lane + 32u]);
+                if (!isnan(v)) ls += expf(v - bv);
+            }
+            const float sum = d_warp_all_sum(ls);
+            if (!(sum > 0.0f) || (1.0f / sum) < p_min) break;
+        }
+
+        const int32_t tok = __ldg(&d_cand_ids[size_t(i) * top_k + bi]);
+        if (tok < 0 || uint32_t(tok) >= vocab) break;
+        if (lane == 0u) d_out_toks[1u + count] = tok;
+        count++;
+        pred = bi;
+    }
+    if (lane == 0u) d_out_toks[0] = int32_t(count);
+}
+
+void launch_dflash2_lattice_walk_greedy(
+    const int32_t* d_cand_ids,
+    const float* d_scores,
+    uint32_t n_draft, uint32_t top_k,
+    float p_min, uint32_t vocab,
+    int32_t* d_out_toks,
+    cudaStream_t stream) {
+    if (d_out_toks == nullptr) return;
+    if (n_draft == 0u || top_k == 0u || top_k > 64u || vocab == 0u) {
+        (void)cudaMemsetAsync(d_out_toks, 0, sizeof(int32_t), stream);
+        return;
+    }
+    k_dflash2_lattice_walk_greedy<<<1, 32, 0, stream>>>(
+        d_cand_ids, d_scores, n_draft, top_k, p_min, vocab, d_out_toks);
 }
 
 }  // namespace f8::cu

@@ -24,6 +24,24 @@ inline constexpr uint8_t kIq4NlUnsigned[16] = {
     129, 141, 153, 166, 181, 197, 217, 241,
 };
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+// Exact AVX-512 VNNI dpbusd wrapper: uses _mm512_dpbusd_epi32 when VNNI is available
+// (including MSVC /arch:AVX512), and an exact non-saturating AVX-512BW fallback otherwise
+// (splits u8 a = (a & 0x7F) + 128*(a >> 7) so maddubs_epi16 never overflows int16).
+static inline __m512i dpbusd_epi32_compat(__m512i acc, __m512i a, __m512i b) {
+#if defined(__AVX512VNNI__) || defined(_MSC_VER)
+    return _mm512_dpbusd_epi32(acc, a, b);
+#else
+    const __m512i ones16 = _mm512_set1_epi16(1);
+    const __m512i a_lo = _mm512_and_si512(a, _mm512_set1_epi8(0x7F));
+    const __m512i a_hi = _mm512_and_si512(_mm512_srli_epi16(a, 7), _mm512_set1_epi8(1));
+    const __m512i p_lo = _mm512_madd_epi16(_mm512_maddubs_epi16(a_lo, b), ones16);
+    const __m512i p_hi = _mm512_slli_epi32(_mm512_madd_epi16(_mm512_maddubs_epi16(a_hi, b), ones16), 7);
+    return _mm512_add_epi32(acc, _mm512_add_epi32(p_lo, p_hi));
+#endif
+}
+#endif
+
 // ---- fp16 / bf16 helpers ----------------------------------------------------
 
 static inline float fp16_to_fp32_inline(uint16_t h) {

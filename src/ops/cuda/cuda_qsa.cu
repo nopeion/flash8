@@ -816,7 +816,7 @@ __global__ void k_qsa_attn_q8_gqa8_reduce(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             l_all += __shfl_xor_sync(0xFFFFFFFFu, l_all, off);
-        if (tid == 0u) sh_inv_l = 1.0f / l_all;
+        if (tid == 0u) sh_inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
     }
     __syncthreads();
 
@@ -930,7 +930,8 @@ __global__ void k_qsa_attn_q8_indexed_reduce(
         }
     }
     const size_t off = (size_t(t) * n_heads + h) * head_dim + d;
-    att[off] = (acc / l_all) * d_sigmoid(gate[off]);
+    const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    att[off] = (acc * inv_l) * d_sigmoid(gate[off]);
 }
 
 __global__ void k_qsa_attn_q4_indexed_splitk(
@@ -1387,7 +1388,8 @@ __global__ void k_qsa_attn_q8_reduce(const float* __restrict__ part_acc,
         }
     }
     float g_val = gate[size_t(h) * head_dim + d];
-    att[size_t(h) * head_dim + d] = (acc / l_all) * d_sigmoid(g_val);
+    const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    att[size_t(h) * head_dim + d] = (acc * inv_l) * d_sigmoid(g_val);
 }
 
 void launch_qsa_attn_q8(const float* d_q, const float* d_gate,
@@ -1759,7 +1761,10 @@ __global__ void k_qsa_topk_tiebreak_and_union(
 
     // 256-thread parallel Union Deduplication + Coalesced uint4 KV Map in shared memory (~15 us!)
     (void)pool_to_u;
-    for (uint32_t i = tid; i < 4096u; i += blockDim.x) ht_key[i] = 0xFFFFFFFFu;
+    for (uint32_t i = tid; i < 4096u; i += blockDim.x) {
+        ht_key[i] = 0xFFFFFFFFu;
+        ht_uid[i] = 0u;
+    }
     if (tid == 0) sh_u_pools = 0;
     __syncthreads();
 
@@ -1783,6 +1788,8 @@ __global__ void k_qsa_topk_tiebreak_and_union(
                         if (uid < 4096u) {
                             ht_uid[slot] = uid;
                             union_pools[uid] = p;
+                        } else {
+                            ht_uid[slot] = 0u;
                         }
                         break;
                     }
@@ -1803,7 +1810,8 @@ __global__ void k_qsa_topk_tiebreak_and_union(
                 slot = (slot + 1u) & 4095u;
                 probes++;
             }
-            const uint32_t base_u = (probes < 4096u ? ht_uid[slot] : 0u) * pool_sz;
+            const uint32_t uid = (probes < 4096u && ht_uid[slot] < 4096u) ? ht_uid[slot] : 0u;
+            const uint32_t base_u = uid * pool_sz;
             if (pool_sz == 4u && (map_stride & 3u) == 0u) {
                 reinterpret_cast<uint4*>(map_t)[i] =
                     make_uint4(base_u, base_u + 1u, base_u + 2u, base_u + 3u);
@@ -2824,39 +2832,57 @@ static float*    g_pf_pm             = nullptr;
 static float*    g_pf_pl             = nullptr;
 static uint32_t  g_pf_pacc_heads     = 0u;
 
+static bool g_pf_fixed_ready = false;
+
 static void ensure_qsa_pf_scratch(uint32_t max_k_pools, uint32_t max_n_pools_needed,
                                   uint32_t n_heads) {
-    if (!g_pf_iq_i8) {
-        cudaMalloc(&g_pf_iq_i8,      size_t(kQsaPfChunkB) * 4u * 4u * 8u * sizeof(int32_t));
-        cudaMalloc(&g_pf_iq_sc,      size_t(kQsaPfChunkB) * 4u * 4u * sizeof(float));
-        cudaMalloc(&g_pf_hist,       size_t(kQsaPfChunkB) * kTopkBinsConst * sizeof(uint32_t));
-        cudaMalloc(&g_pf_tb,         size_t(kQsaPfChunkB) * sizeof(uint32_t));
-        cudaMalloc(&g_pf_counts,     size_t(kQsaPfChunkB) * 2u * sizeof(uint32_t));
-        cudaMalloc(&g_pf_tie_idx,    size_t(kQsaPfChunkB) * kQsaPfMaxTies * sizeof(uint32_t));
-        cudaMalloc(&g_pf_tie_val,    size_t(kQsaPfChunkB) * kQsaPfMaxTies * sizeof(float));
-        cudaMalloc(&g_pf_tok_npools, size_t(kQsaPfChunkB) * sizeof(uint32_t));
+    auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    if (!g_pf_fixed_ready) {
+        try {
+            cu_malloc_checked(&g_pf_iq_i8,      size_t(kQsaPfChunkB) * 4u * 4u * 8u * sizeof(int32_t), "g_pf_iq_i8");
+            cu_malloc_checked(&g_pf_iq_sc,      size_t(kQsaPfChunkB) * 4u * 4u * sizeof(float),        "g_pf_iq_sc");
+            cu_malloc_checked(&g_pf_hist,       size_t(kQsaPfChunkB) * kTopkBinsConst * sizeof(uint32_t), "g_pf_hist");
+            cu_malloc_checked(&g_pf_tb,         size_t(kQsaPfChunkB) * sizeof(uint32_t),               "g_pf_tb");
+            cu_malloc_checked(&g_pf_counts,     size_t(kQsaPfChunkB) * 2u * sizeof(uint32_t),          "g_pf_counts");
+            cu_malloc_checked(&g_pf_tie_idx,    size_t(kQsaPfChunkB) * kQsaPfMaxTies * sizeof(uint32_t), "g_pf_tie_idx");
+            cu_malloc_checked(&g_pf_tie_val,    size_t(kQsaPfChunkB) * kQsaPfMaxTies * sizeof(float),  "g_pf_tie_val");
+            cu_malloc_checked(&g_pf_tok_npools, size_t(kQsaPfChunkB) * sizeof(uint32_t),               "g_pf_tok_npools");
+            g_pf_fixed_ready = true;
+        } catch (...) {
+            cf(g_pf_iq_i8); cf(g_pf_iq_sc); cf(g_pf_hist); cf(g_pf_tb);
+            cf(g_pf_counts); cf(g_pf_tie_idx); cf(g_pf_tie_val); cf(g_pf_tok_npools);
+            throw;
+        }
     }
     if (max_k_pools > g_pf_max_kp_stride) {
-        if (g_pf_gt_idx) cudaFree(g_pf_gt_idx);
-        g_pf_max_kp_stride = ((max_k_pools + 511u) / 512u) * 512u;
-        if (g_pf_max_kp_stride == 0u) g_pf_max_kp_stride = 512u;
-        cudaMalloc(&g_pf_gt_idx, size_t(kQsaPfChunkB) * g_pf_max_kp_stride * sizeof(uint32_t));
+        cf(g_pf_gt_idx);
+        g_pf_max_kp_stride = 0u;
+        uint32_t next_stride = ((max_k_pools + 511u) / 512u) * 512u;
+        if (next_stride == 0u) next_stride = 512u;
+        cu_malloc_checked(&g_pf_gt_idx, size_t(kQsaPfChunkB) * next_stride * sizeof(uint32_t), "g_pf_gt_idx");
+        g_pf_max_kp_stride = next_stride;
     }
     if (max_n_pools_needed > g_pf_scores_stride) {
-        if (g_pf_scores) cudaFree(g_pf_scores);
-        g_pf_scores_stride = ((max_n_pools_needed + 4095u) / 4096u) * 4096u;
-        if (g_pf_scores_stride == 0u) g_pf_scores_stride = 4096u;
-        cudaMalloc(&g_pf_scores, size_t(kQsaPfChunkB) * g_pf_scores_stride * sizeof(float));
+        cf(g_pf_scores);
+        g_pf_scores_stride = 0u;
+        uint32_t next_stride = ((max_n_pools_needed + 4095u) / 4096u) * 4096u;
+        if (next_stride == 0u) next_stride = 4096u;
+        cu_malloc_checked(&g_pf_scores, size_t(kQsaPfChunkB) * next_stride * sizeof(float), "g_pf_scores");
+        g_pf_scores_stride = next_stride;
     }
     if (n_heads > g_pf_pacc_heads) {
-        if (g_pf_pacc) cudaFree(g_pf_pacc);
-        if (g_pf_pm)   cudaFree(g_pf_pm);
-        if (g_pf_pl)   cudaFree(g_pf_pl);
-        g_pf_pacc_heads = n_heads;
-        const size_t n_slots = size_t(kQsaPfChunkB) * g_pf_pacc_heads * kQsaPfSplits;
-        cudaMalloc(&g_pf_pacc, n_slots * 256u * sizeof(float));
-        cudaMalloc(&g_pf_pm,   n_slots * sizeof(float));
-        cudaMalloc(&g_pf_pl,   n_slots * sizeof(float));
+        cf(g_pf_pacc); cf(g_pf_pm); cf(g_pf_pl);
+        g_pf_pacc_heads = 0u;
+        const size_t n_slots = size_t(kQsaPfChunkB) * n_heads * kQsaPfSplits;
+        try {
+            cu_malloc_checked(&g_pf_pacc, n_slots * 256u * sizeof(float), "g_pf_pacc");
+            cu_malloc_checked(&g_pf_pm,   n_slots * sizeof(float),        "g_pf_pm");
+            cu_malloc_checked(&g_pf_pl,   n_slots * sizeof(float),        "g_pf_pl");
+            g_pf_pacc_heads = n_heads;
+        } catch (...) {
+            cf(g_pf_pacc); cf(g_pf_pm); cf(g_pf_pl);
+            throw;
+        }
     }
 }
 

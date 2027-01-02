@@ -390,6 +390,17 @@ void launch_gemm_q(uint32_t ggml_type, const void* d_W, const float* d_X,
                    float* d_Y, uint32_t out_rows, uint32_t in_cols, uint32_t B,
                    cudaStream_t stream, bool add_to_y = false, float scale = 1.0f);
 
+// Pre-quantize shared activation X[B, in_cols] once into internal Q8_1 scratch
+// so consecutive projections (e.g., Q/K/V/Gate or Gate/Up) reuse it with zero
+// extra VRAM and zero redundant quantization launches.
+bool gemm_q_uses_q8_1(uint32_t ggml_type, uint32_t in_cols, uint32_t B);
+bool launch_prepare_x_q8_1(const float* d_X, uint32_t in_cols, uint32_t B,
+                           cudaStream_t stream);
+void launch_gemm_q_preq(uint32_t ggml_type, const void* d_W, const float* d_X,
+                        float* d_Y, uint32_t out_rows, uint32_t in_cols, uint32_t B,
+                        cudaStream_t stream, bool x_prequantized = true,
+                        bool add_to_y = false, float scale = 1.0f);
+
 void launch_dequant_rows_batch(uint32_t ggml_type, const void* d_table,
                                const int32_t* d_tok_ids, float* d_out,
                                uint32_t hidden, uint32_t B, cudaStream_t stream);
@@ -653,12 +664,14 @@ void launch_dflash_inject_kv(
     uint32_t ring_cap, double rope_theta, float rms_eps, cudaStream_t stream);
 
 // Noise-block per-head optional Q/K RMSNorm + NEOX RoPE (d, d + head_dim/2) at (start_pos + t).
+// When d_pos_ptr != nullptr, reads start_pos from GPU device memory (CUDA-Graph capture safe).
 void launch_dflash_qk_norm_rope_neox(
     float* d_q, float* d_k,
     const float* d_q_norm, const float* d_k_norm,
     uint32_t B, uint32_t start_pos,
     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-    double rope_theta, float rms_eps, cudaStream_t stream);
+    double rope_theta, float rms_eps, cudaStream_t stream,
+    const uint32_t* d_pos_ptr = nullptr);
 
 // Exact DFlash-2 dynamic grouped causal conv1d over a single block of B tokens:
 //   d_hidden:  [B, hidden]
@@ -677,22 +690,22 @@ void launch_dflash2_conv(
 //   1) Every ring slot s in [0..ring_cap) where k_pos = d_ring_pos[s] >= 0,
 //      k_pos < int32_t(block_pos0), and (int32_t(block_pos0 + t) - k_pos) < int32_t(sliding_window).
 //   2) Every noise-block token u in [0..B-1] bidirectionally (d_k_noise, d_v_noise).
+// When d_pos_ptr != nullptr, reads block_pos0 from GPU device memory (CUDA-Graph capture safe).
 void launch_dflash_attn_noncausal(
     const float* d_q,
     const uint16_t* d_k_ring_f16, const uint16_t* d_v_ring_f16, const int32_t* d_ring_pos,
     const float* d_k_noise, const float* d_v_noise,
     float* d_att, uint32_t B, uint32_t block_pos0,
     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-    uint32_t sliding_window, uint32_t ring_cap, cudaStream_t stream);
+    uint32_t sliding_window, uint32_t ring_cap, cudaStream_t stream,
+    const uint32_t* d_pos_ptr = nullptr);
 
 // Exact DFlash-2 selector lattice on GPU for a single block of B tokens (2 <= B <= 16):
 //   - Extracts Top-K (top_k <= 32, typically 16) candidates & unary logits from d_logits[1..B-1, vocab].
 //   - Evaluates bilinear transition scores using BF16 d_selector_prev[vocab, rank],
 //     BF16 d_selector_next[vocab, rank], and FP32 d_gate[B, rank], plus unary logits
 //     and optional post-correction tanh softcap.
-//   - Outputs compact arrays ready for tiny D2H copy (~16 KB):
-//       d_cand_ids[(B - 1) * top_k]
-//       d_scores  [(B - 1) * top_k * top_k]  (for pos 1, rows 0..top_k-1 hold identical anchor scores)
+//   - When d_anchor_ptr != nullptr, reads anchor_tok from GPU device memory (CUDA-Graph capture safe).
 void launch_dflash2_selector_lattice(
     const float* d_logits,
     const float* d_gate,
@@ -702,6 +715,17 @@ void launch_dflash2_selector_lattice(
     uint32_t B, uint32_t vocab, uint32_t rank, uint32_t top_k,
     bool softcap_post, float softcap,
     int32_t* d_cand_ids, float* d_scores,
+    cudaStream_t stream,
+    const int32_t* d_anchor_ptr = nullptr);
+
+// 1-warp GPU greedy lattice walk over DFlash-2 selector scores (eliminates 16 KB D2H + CPU loop).
+// Writes d_out_toks[0] = n_emitted (0..n_draft) and d_out_toks[1..n_emitted] = drafted token IDs.
+void launch_dflash2_lattice_walk_greedy(
+    const int32_t* d_cand_ids,
+    const float* d_scores,
+    uint32_t n_draft, uint32_t top_k,
+    float p_min, uint32_t vocab,
+    int32_t* d_out_toks,
     cudaStream_t stream);
 
 }  // namespace f8::cu

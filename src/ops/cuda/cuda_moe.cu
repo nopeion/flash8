@@ -19,7 +19,8 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
     const uint32_t lane = tid & 31u;
 
     if (n_experts <= 256u) {
-        const float v = (tid < n_experts) ? logits[tid] : -1e30f;
+        const float raw_v = (tid < n_experts) ? logits[tid] : -1e30f;
+        const float v = isfinite(raw_v) ? raw_v : -1e30f;
 
         // 1. Block-wide max via warp shuffle + 8-float shared memory
         float wmax = v;
@@ -46,7 +47,7 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
         if (wid == 0u) {
             float bs = (lane < 8u) ? sh_val[lane] : 0.0f;
             bs = warp_sum(bs);
-            if (lane == 0u) sh_inv = 1.0f / bs;
+            if (lane == 0u) sh_inv = (bs > 0.0f && isfinite(bs)) ? (1.0f / bs) : 0.0f;
         }
         __syncthreads();
         p = (tid < n_experts) ? (p * sh_inv) : -2.0f;
@@ -74,8 +75,8 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
                     if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
                 }
                 if (lane == 0u) {
-                    const uint32_t win_i = (cv > -1.0f) ? ci : 0u;
-                    const float win_v = (cv > -1.0f) ? cv : -1.0f;
+                    const uint32_t win_i = (cv >= 0.0f) ? ci : 0u;
+                    const float win_v = (cv >= 0.0f) ? cv : 0.0f;
                     top_idx[j] = win_i;
                     top_w[j] = win_v;
                     topk_sum += win_v;
@@ -86,7 +87,7 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
             if (tid == sh_win_tid) p = -2.0f;
         }
         if (norm_topk && tid == 0u) {
-            const float winv = 1.0f / fmaxf(topk_sum, 1e-20f);
+            const float winv = (topk_sum > 0.0f) ? (1.0f / fmaxf(topk_sum, 1e-20f)) : 0.0f;
             for (uint32_t j = 0; j < k; j++) top_w[j] *= winv;
         }
         return;
@@ -94,7 +95,10 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
 
     // Generic parallel fallback for n_experts > 256 (zero extra global/shared memory).
     float lmax = -1e30f;
-    for (uint32_t i = tid; i < n_experts; i += 256u) lmax = fmaxf(lmax, logits[i]);
+    for (uint32_t i = tid; i < n_experts; i += 256u) {
+        const float lv = logits[i];
+        if (isfinite(lv)) lmax = fmaxf(lmax, lv);
+    }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         lmax = fmaxf(lmax, __shfl_down_sync(0xFFFFFFFFu, lmax, off));
@@ -111,14 +115,17 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
     const float mx = sh_mx;
 
     float lsum = 0.0f;
-    for (uint32_t i = tid; i < n_experts; i += 256u) lsum += __expf(logits[i] - mx);
+    for (uint32_t i = tid; i < n_experts; i += 256u) {
+        const float lv = logits[i];
+        lsum += isfinite(lv) ? __expf(lv - mx) : 0.0f;
+    }
     lsum = warp_sum(lsum);
     if (lane == 0u) sh_val[wid] = lsum;
     __syncthreads();
     if (wid == 0u) {
         float bs = (lane < 8u) ? sh_val[lane] : 0.0f;
         bs = warp_sum(bs);
-        if (lane == 0u) sh_inv = 1.0f / bs;
+        if (lane == 0u) sh_inv = (bs > 0.0f && isfinite(bs)) ? (1.0f / bs) : 0.0f;
     }
     __syncthreads();
     const float inv = sh_inv;
@@ -133,7 +140,8 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
                 if (top_idx[m] == i) { used = true; break; }
             }
             if (!used) {
-                const float pv = __expf(logits[i] - mx) * inv;
+                const float lv = logits[i];
+                const float pv = isfinite(lv) ? (__expf(lv - mx) * inv) : 0.0f;
                 if (pv > bv || (pv == bv && i < bi)) { bv = pv; bi = i; }
             }
         }
@@ -155,8 +163,8 @@ __device__ __forceinline__ void d_moe_route_row(const float* __restrict__ logits
                 if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
             }
             if (lane == 0u) {
-                const uint32_t win_i = (cv > -1.0f) ? ci : 0u;
-                const float win_v = (cv > -1.0f) ? cv : -1.0f;
+                const uint32_t win_i = (cv >= 0.0f) ? ci : 0u;
+                const float win_v = (cv >= 0.0f) ? cv : 0.0f;
                 top_idx[j] = win_i;
                 top_w[j] = win_v;
                 topk_sum += win_v;
@@ -2490,13 +2498,22 @@ static uint32_t*    g_wmma_dp_ntiles   = nullptr;
 static uint32_t*    g_wmma_dp_toks     = nullptr;
 static float*       g_wmma_dp_w        = nullptr;
 
+static bool g_wmma_dp_ready = false;
+
 static void ensure_wmma_dp_scratch() {
-    if (!g_wmma_dp_slot_off) {
-        cudaMalloc(&g_wmma_dp_slot_off, size_t(kWmmaDpMaxExperts) * sizeof(size_t));
-        cudaMalloc(&g_wmma_dp_tiles,    size_t(kWmmaDpMaxTiles) * sizeof(MoeWmmaTile));
-        cudaMalloc(&g_wmma_dp_ntiles,   sizeof(uint32_t));
-        cudaMalloc(&g_wmma_dp_toks,     size_t(kWmmaDpMaxTasks) * sizeof(uint32_t));
-        cudaMalloc(&g_wmma_dp_w,        size_t(kWmmaDpMaxTasks) * sizeof(float));
+    if (g_wmma_dp_ready) return;
+    auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    try {
+        cu_malloc_checked(&g_wmma_dp_slot_off, size_t(kWmmaDpMaxExperts) * sizeof(size_t),  "g_wmma_dp_slot_off");
+        cu_malloc_checked(&g_wmma_dp_tiles,    size_t(kWmmaDpMaxTiles) * sizeof(MoeWmmaTile), "g_wmma_dp_tiles");
+        cu_malloc_checked(&g_wmma_dp_ntiles,   sizeof(uint32_t),                             "g_wmma_dp_ntiles");
+        cu_malloc_checked(&g_wmma_dp_toks,     size_t(kWmmaDpMaxTasks) * sizeof(uint32_t),   "g_wmma_dp_toks");
+        cu_malloc_checked(&g_wmma_dp_w,        size_t(kWmmaDpMaxTasks) * sizeof(float),      "g_wmma_dp_w");
+        g_wmma_dp_ready = true;
+    } catch (...) {
+        cf(g_wmma_dp_slot_off); cf(g_wmma_dp_tiles); cf(g_wmma_dp_ntiles);
+        cf(g_wmma_dp_toks); cf(g_wmma_dp_w);
+        throw;
     }
 }
 

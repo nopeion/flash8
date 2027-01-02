@@ -1357,12 +1357,22 @@ static size_t g_ple_batch_cap = 0;
 
 static void ensure_ple_batch_scratch(size_t need_elems) {
     if (need_elems > g_ple_batch_cap) {
-        if (g_ple_batch_gated) cudaFree(g_ple_batch_gated);
-        if (g_ple_batch_normed) cudaFree(g_ple_batch_normed);
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        const size_t prev_cap = g_ple_batch_cap;
+        cf(g_ple_batch_gated);
+        cf(g_ple_batch_normed);
+        g_ple_batch_cap = 0;
         const size_t rounded = ((need_elems + 4095u) / 4096u) * 4096u;
-        g_ple_batch_cap = (rounded > g_ple_batch_cap * 2u) ? rounded : (g_ple_batch_cap * 2u);
-        cudaMalloc(&g_ple_batch_gated, g_ple_batch_cap * sizeof(float));
-        cudaMalloc(&g_ple_batch_normed, g_ple_batch_cap * sizeof(float));
+        const size_t next_cap = (rounded > prev_cap * 2u) ? rounded : (prev_cap * 2u);
+        try {
+            cu_malloc_checked(&g_ple_batch_gated, next_cap * sizeof(float), "g_ple_batch_gated");
+            cu_malloc_checked(&g_ple_batch_normed, next_cap * sizeof(float), "g_ple_batch_normed");
+            g_ple_batch_cap = next_cap;
+        } catch (...) {
+            cf(g_ple_batch_gated);
+            cf(g_ple_batch_normed);
+            throw;
+        }
     }
 }
 

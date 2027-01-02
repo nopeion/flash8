@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -139,10 +140,12 @@ struct HttpRequest {
 };
 
 bool const_time_eq(const std::string& a, const std::string& b) {
-    if (a.size() != b.size()) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); i++) {
-        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    const size_t max_len = std::max(a.size(), b.size());
+    unsigned char diff = (a.size() != b.size()) ? 1u : 0u;
+    for (size_t i = 0; i < max_len; i++) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff |= static_cast<unsigned char>(ca ^ cb);
     }
     return diff == 0;
 }
@@ -161,7 +164,57 @@ bool bearer_auth_ok(const std::string& auth_hdr, const std::string& expected_key
     return const_time_eq(auth_hdr.substr(b, e - b), expected_key);
 }
 
-bool read_http_request(SocketFd s, HttpRequest& req) {
+constexpr size_t kMaxHttpBodyBytes = 64u * 1024u * 1024u;
+
+bool parse_strict_dec_size(const std::string& s, size_t& out) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) b++;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+    if (b == e) return false;
+    uint64_t val = 0;
+    for (size_t i = b; i < e; i++) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < '0' || c > '9') return false;
+        const uint64_t d = uint64_t(c - '0');
+        if (val > (uint64_t(kMaxHttpBodyBytes) - d) / 10u) return false;
+        val = val * 10u + d;
+    }
+    out = static_cast<size_t>(val);
+    return true;
+}
+
+bool parse_strict_hex_size(const std::string& s, size_t& out) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) b++;
+    size_t e = s.find(';', b);
+    if (e == std::string::npos) e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) e--;
+    if (b == e) return false;
+    uint64_t val = 0;
+    for (size_t i = b; i < e; i++) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        uint64_t d = 0;
+        if (c >= '0' && c <= '9') d = uint64_t(c - '0');
+        else if (c >= 'a' && c <= 'f') d = 10u + uint64_t(c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10u + uint64_t(c - 'A');
+        else return false;
+        if (val > (uint64_t(kMaxHttpBodyBytes) - d) / 16u) return false;
+        val = val * 16u + d;
+    }
+    out = static_cast<size_t>(val);
+    return true;
+}
+
+bool req_requires_auth(const HttpRequest& req, const std::string& api_key) {
+    if (api_key.empty()) return false;
+    if (req.method == "OPTIONS") return false;
+    if (req.method == "GET" && (req.path == "/health" || req.path == "/")) return false;
+    return true;
+}
+
+bool read_http_request(SocketFd s, HttpRequest& req, const std::string& api_key, bool& auth_rejected) {
+    auth_rejected = false;
     std::string buf;
     buf.reserve(4096);
     char tmp[8192];
@@ -185,6 +238,7 @@ bool read_http_request(SocketFd s, HttpRequest& req) {
     if (qpos != std::string::npos) req.path = req.path.substr(0, qpos);
 
     size_t content_len = 0;
+    bool has_content_len = false;
     bool is_chunked = false;
     bool expect_100 = false;
     std::istringstream iss(hdr);
@@ -194,7 +248,11 @@ bool read_http_request(SocketFd s, HttpRequest& req) {
         std::string lower = line;
         for (char& c : lower) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
         if (lower.rfind("content-length:", 0) == 0) {
-            content_len = size_t(std::strtoull(lower.c_str() + 15, nullptr, 10));
+            size_t parsed_len = 0;
+            if (!parse_strict_dec_size(lower.substr(15), parsed_len)) return false;
+            if (has_content_len && parsed_len != content_len) return false;
+            has_content_len = true;
+            content_len = parsed_len;
         } else if (lower.rfind("transfer-encoding:", 0) == 0 && lower.find("chunked") != std::string::npos) {
             is_chunked = true;
         } else if (lower.rfind("expect:", 0) == 0 && lower.find("100-continue") != std::string::npos) {
@@ -209,8 +267,15 @@ bool read_http_request(SocketFd s, HttpRequest& req) {
         }
     }
 
+    if (has_content_len && is_chunked) return false;
+
+    if (req_requires_auth(req, api_key) && !bearer_auth_ok(req.authorization, api_key)) {
+        auth_rejected = true;
+        return true;
+    }
+
     if (expect_100) {
-        send_str(s, "HTTP/1.1 100 Continue\r\n\r\n");
+        if (!send_str(s, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
     }
 
     std::string raw_body = buf.substr(hdr_end + 4);
@@ -219,31 +284,44 @@ bool read_http_request(SocketFd s, HttpRequest& req) {
         size_t pos = 0;
         while (true) {
             while (raw_body.find("\r\n", pos) == std::string::npos) {
+                if (raw_body.size() - pos > 1024u) return false;
                 auto n = recv(s, tmp, sizeof(tmp), 0);
                 if (n <= 0) return false;
                 raw_body.append(tmp, size_t(n));
             }
             size_t crlf = raw_body.find("\r\n", pos);
-            size_t chunk_sz = size_t(std::strtoull(raw_body.substr(pos, crlf - pos).c_str(), nullptr, 16));
+            size_t chunk_sz = 0;
+            if (!parse_strict_hex_size(raw_body.substr(pos, crlf - pos), chunk_sz)) return false;
             pos = crlf + 2;
             if (chunk_sz == 0) break;
-            while (raw_body.size() < pos + chunk_sz + 2) {
+            if (chunk_sz > kMaxHttpBodyBytes - req.body.size()) return false;
+            while (raw_body.size() - pos < chunk_sz + 2u) {
                 auto n = recv(s, tmp, sizeof(tmp), 0);
                 if (n <= 0) return false;
                 raw_body.append(tmp, size_t(n));
             }
+            if (raw_body[pos + chunk_sz] != '\r' || raw_body[pos + chunk_sz + 1] != '\n') return false;
             req.body.append(raw_body.data() + pos, chunk_sz);
-            pos += chunk_sz + 2;
+            pos += chunk_sz + 2u;
+            if (pos > 65536u) {
+                raw_body.erase(0, pos);
+                pos = 0;
+            }
         }
     } else {
+        if (content_len > kMaxHttpBodyBytes) return false;
         req.body = std::move(raw_body);
-        req.body.reserve(content_len);
-        while (req.body.size() < content_len) {
-            auto n = recv(s, tmp, sizeof(tmp), 0);
-            if (n <= 0) return false;
-            req.body.append(tmp, size_t(n));
+        if (req.body.size() > content_len) {
+            req.body.resize(content_len);
+        } else {
+            req.body.reserve(content_len);
+            while (req.body.size() < content_len) {
+                auto n = recv(s, tmp, sizeof(tmp), 0);
+                if (n <= 0) return false;
+                req.body.append(tmp, size_t(n));
+            }
+            if (req.body.size() > content_len) req.body.resize(content_len);
         }
-        if (req.body.size() > content_len) req.body.resize(content_len);
     }
     return true;
 }
@@ -325,18 +403,20 @@ void cleanup_session_files() {
     }
 }
 
+volatile sig_atomic_t g_stop_requested = 0;
+
 #ifdef _WIN32
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_CLOSE_EVENT ||
         ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
-        cleanup_session_files();
+        g_stop_requested = 1;
+        return TRUE;
     }
     return FALSE;
 }
 #else
 void posix_signal_handler(int /*sig*/) {
-    cleanup_session_files();
-    _exit(0);
+    g_stop_requested = 1;
 }
 #endif
 
@@ -550,11 +630,18 @@ void handle_client(ServerRuntime& rt, const ServerModelInfo& model_info,
                    InferenceEngine& engine, const ServerConfig& cfg, SocketFd cli) {
     const Tokenizer& tokenizer = *model_info.tokenizer;
     const bool is_muse = (model_info.arch == ModelArchKind::MuseGlimmer);
-    // Guard against stalled idle clients while reading headers/body.
+    // Guard against stalled idle clients while reading headers/body or sending responses.
     set_socket_timeout(cli, SO_RCVTIMEO, 15000);
+    set_socket_timeout(cli, SO_SNDTIMEO, 30000);
 
     HttpRequest req;
-    if (!read_http_request(cli, req)) return;
+    bool auth_rejected = false;
+    if (!read_http_request(cli, req, cfg.api_key, auth_rejected)) return;
+    if (auth_rejected) {
+        send_json(cli, 401, "Unauthorized",
+                  "{\"error\":{\"message\":\"invalid or missing API key\",\"type\":\"authentication_error\"}}");
+        return;
+    }
 
     set_socket_timeout(cli, SO_RCVTIMEO, 0);
 
@@ -1647,7 +1734,15 @@ int run_openai_server(const ServerModelInfo& model_info, InferenceEngine& engine
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(cfg.port);
-    inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr);
+    const std::string bind_host = (cfg.host == "localhost") ? "127.0.0.1" : cfg.host;
+    if (inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1) {
+        fprintf(stderr, "invalid IPv4 bind host '%s'\n", cfg.host.c_str());
+        close_socket(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
 
     if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == kSocketError) {
         fprintf(stderr, "bind(%s:%u) failed (err=%d)\n", cfg.host.c_str(), cfg.port, last_sock_error());
@@ -1731,7 +1826,20 @@ int run_openai_server(const ServerModelInfo& model_info, InferenceEngine& engine
            cfg.moe_profile_path.empty() ? "" : ", moe_profile=on");
     fflush(stdout);
 
-    while (true) {
+    g_stop_requested = 0;
+    while (!g_stop_requested) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(srv, &rfds);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 250000;
+#ifdef _WIN32
+        int sel = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+        int sel = select(srv + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+        if (sel <= 0) continue;
         SocketFd cli = accept(srv, nullptr, nullptr);
         if (cli == kInvalidSocket) continue;
         int nodelay = 1;
@@ -1761,7 +1869,13 @@ int run_openai_server(const ServerModelInfo& model_info, InferenceEngine& engine
                         }
                     }
                 } conn_guard{rt, cli};
-                handle_client(rt, model_info, engine, cfg, cli);
+                try {
+                    handle_client(rt, model_info, engine, cfg, cli);
+                } catch (const std::exception& e) {
+                    fprintf(stderr, "[flash8-server] unhandled client error: %s\n", e.what());
+                } catch (...) {
+                    fprintf(stderr, "[flash8-server] unhandled unknown client error\n");
+                }
             }).detach();
         } catch (...) {
             close_socket(cli);

@@ -120,22 +120,26 @@ private:
     struct Cursor {
         const uint8_t* p;
         const uint8_t* end;
-        uint8_t u8() { F8_CHECK(p + 1 <= end, "gguf: unexpected EOF"); return *p++; }
-        uint16_t u16() { F8_CHECK(p + 2 <= end, "gguf: unexpected EOF"); uint16_t x; memcpy(&x, p, 2); p += 2; return x; }
-        uint32_t u32() { F8_CHECK(p + 4 <= end, "gguf: unexpected EOF"); uint32_t x; memcpy(&x, p, 4); p += 4; return x; }
-        uint64_t u64() { F8_CHECK(p + 8 <= end, "gguf: unexpected EOF"); uint64_t x; memcpy(&x, p, 8); p += 8; return x; }
-        int64_t i64() { F8_CHECK(p + 8 <= end, "gguf: unexpected EOF"); int64_t x; memcpy(&x, p, 8); p += 8; return x; }
-        double f64() { F8_CHECK(p + 8 <= end, "gguf: unexpected EOF"); double x; memcpy(&x, p, 8); p += 8; return x; }
+        size_t remaining() const { return size_t(end - p); }
+        uint8_t u8() { F8_CHECK(remaining() >= 1u, "gguf: unexpected EOF"); return *p++; }
+        uint16_t u16() { F8_CHECK(remaining() >= 2u, "gguf: unexpected EOF"); uint16_t x; memcpy(&x, p, 2); p += 2; return x; }
+        uint32_t u32() { F8_CHECK(remaining() >= 4u, "gguf: unexpected EOF"); uint32_t x; memcpy(&x, p, 4); p += 4; return x; }
+        uint64_t u64() { F8_CHECK(remaining() >= 8u, "gguf: unexpected EOF"); uint64_t x; memcpy(&x, p, 8); p += 8; return x; }
+        int64_t i64() { F8_CHECK(remaining() >= 8u, "gguf: unexpected EOF"); int64_t x; memcpy(&x, p, 8); p += 8; return x; }
+        double f64() { F8_CHECK(remaining() >= 8u, "gguf: unexpected EOF"); double x; memcpy(&x, p, 8); p += 8; return x; }
         std::string str() {
             uint64_t n = u64();
-            F8_CHECK(p + n <= end, "gguf: string overruns file");
-            std::string s(reinterpret_cast<const char*>(p), n);
-            p += n;
+            F8_CHECK(n <= remaining(), "gguf: string overruns file");
+            std::string s(reinterpret_cast<const char*>(p), size_t(n));
+            p += size_t(n);
             return s;
         }
     };
     void parse_shard(uint32_t shard_idx, bool load_kvs, bool replace_existing);
 };
+
+// Lightweight single-shard architecture probe (avoids mapping/parsing all split shards twice).
+std::string probe_gguf_arch(const std::string& path);
 
 // helpers to pull common KV shapes
 uint64_t kv_u64(const GgufFile& g, const std::string& key, uint64_t def = 0);

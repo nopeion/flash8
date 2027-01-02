@@ -219,6 +219,49 @@ static void test_gguf_tokenizer(const char* gguf_path) {
     printf("\n");
 }
 
+static void test_tokenizer_hardening() {
+    // Negative vocab ID must throw cleanly rather than wrapping size_t(-1)
+    {
+        auto j = json::parse(R"({"model":{"type":"BPE","vocab":{"a":-1,"b":1},"merges":[]}})");
+        bool threw = false;
+        try { (void)Tokenizer::from_json(j); } catch (const std::exception& e) {
+            threw = (std::string(e.what()).find("out of range") != std::string::npos);
+        }
+        CHECK_EQ(threw, true, "reject negative vocab id");
+    }
+    // Negative added_tokens ID must throw cleanly
+    {
+        auto j = json::parse(R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]},"added_tokens":[{"content":"<|bad|>","id":-5,"special":true}]})");
+        bool threw = false;
+        try { (void)Tokenizer::from_json(j); } catch (const std::exception& e) {
+            threw = (std::string(e.what()).find("out of range") != std::string::npos);
+        }
+        CHECK_EQ(threw, true, "reject negative added_token id");
+    }
+    // Cached SpecialIndex matches longest special token first and respects allow_special
+    {
+        auto j = json::parse(R"({
+            "model":{"type":"BPE","vocab":{"a":0,"b":1,"<":2,"|":3,"x":4,">":5},"merges":[]},
+            "added_tokens":[
+                {"content":"<|x|>","id":10,"special":true},
+                {"content":"<|x|>long","id":11,"special":true}
+            ]
+        })");
+        Tokenizer t = Tokenizer::from_json(j);
+        auto ids_sp = t.encode("a<|x|>longb<|x|>", true);
+        std::vector<int32_t> expect_sp = {0, 11, 1, 10};
+        CHECK_EQ(ids_sp, expect_sp, "cached special index longest match");
+        auto ids_plain = t.encode("<|x|>", false);
+        for (int32_t id : ids_plain) {
+            if (id == 10 || id == 11) {
+                printf("FAIL allow_special=false matched special token\n");
+                failures++;
+                break;
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("test_byte_remap...\n");
@@ -229,6 +272,8 @@ int main(int argc, char** argv) {
     test_pre_tokenize_gpt4o();
     printf("test_bpe_synthetic...\n");
     test_bpe_synthetic();
+    printf("test_tokenizer_hardening...\n");
+    test_tokenizer_hardening();
     const char* gguf_path = argc > 1 ? argv[1] : getenv("F8_TEST_GGUF");
     if (gguf_path && *gguf_path) {
         printf("test_gguf_tokenizer...\n");

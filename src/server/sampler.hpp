@@ -57,11 +57,19 @@ public:
     // Zero-allocation fast O(vocab) top-k extraction + sampling over full logits.
     int32_t sample(const float* logits, uint32_t vocab, const SampleParams& p,
                    const std::unordered_map<int32_t, uint32_t>* seen = nullptr) {
+        if (vocab == 0) return 0;
         if (p.temperature <= 0.0f && (!seen || seen->empty() || p.presence_penalty == 0.0f)) {
             int32_t best = 0;
-            float best_v = logits[0];
-            for (uint32_t i = 1; i < vocab; i++) {
-                if (logits[i] > best_v) { best_v = logits[i]; best = int32_t(i); }
+            float best_v = -std::numeric_limits<float>::infinity();
+            bool have_valid = false;
+            for (uint32_t i = 0; i < vocab; i++) {
+                const float v = logits[i];
+                if (std::isnan(v)) continue;
+                if (!have_valid || v > best_v) {
+                    best_v = v;
+                    best = int32_t(i);
+                    have_valid = true;
+                }
             }
             return best;
         }
@@ -105,6 +113,7 @@ private:
 
         for (uint32_t i = 0; i < vocab; i++) {
             float v = logits[i];
+            if (std::isnan(v)) continue;
             if (hsz < k) {
                 if (apply_pen && seen->count(int32_t(i))) v -= pres_pen;
                 heap[hsz++] = {int32_t(i), v};
@@ -148,6 +157,7 @@ private:
         for (uint32_t i = 0; i < m; i++) {
             if (ids[i] < 0 || ids[i] == 0x7FFFFFFF) continue;
             float v = vals[i];
+            if (std::isnan(v)) continue;
             if (apply_pen && seen->count(ids[i])) v -= p.presence_penalty;
             buf[out_n++] = {ids[i], v};
         }
@@ -163,6 +173,10 @@ private:
 
         const float inv_t = 1.0f / p.temperature;
         const float mx = buf[0].v;
+        if (!std::isfinite(mx)) {
+            buf[0].v = 1.0f;
+            return 1;
+        }
         float sum = 0.0f;
         for (uint32_t i = 0; i < out_n; i++) {
             buf[i].v = std::exp((buf[i].v - mx) * inv_t);

@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -307,19 +308,33 @@ static void test_muse_attention_swa_and_global() {
             CHECK(c_pf >= min_cos, "muse prefill attention cosine");
             CHECK(c_dc >= min_cos, "muse decode16 attention cosine");
 
+            // Verify B=4 decode path (NWarps=4 Tensor Core batch-shared Split-K)
+            if (!is_q4) {
+                std::vector<float> gpu_b4(4u * q_dim);
+                cu::launch_muse_attn_decode(
+                    d_q + 80u * q_dim, d_g + 80u * q_dim, d_kc, d_vc, d_att + 80u * q_dim,
+                    4u, 80u, nullptr, n_heads, n_kv_heads, head_dim,
+                    is_swa, window, ring_cap, false, nullptr);
+                CUDA_OK(cudaMemcpy(gpu_b4.data(), d_att + 80u * q_dim, 4u * q_dim * 4, cudaMemcpyDeviceToHost));
+                std::vector<float> ref_b4(ref_att.begin() + 80 * q_dim, ref_att.begin() + 84 * q_dim);
+                const double c_b4 = cosine_sim(ref_b4, gpu_b4);
+                printf("  muse attn B=4 (swa=%d): cos=%.6f\n", int(is_swa), c_b4);
+                CHECK(c_b4 >= 0.9999, "muse decode4 attention cosine");
+            }
+
             // Rollback safety test for SWA: after writing speculative tokens 80..95,
             // re-running B=1 decode at pos=80 (simulating 0/15 acceptance!) must match ref[80]!
-            if (is_swa && !is_q4) {
+            if (!is_q4) {
                 std::vector<float> gpu_rb(q_dim);
                 cu::launch_muse_attn_decode(
                     d_q + 80u * q_dim, d_g + 80u * q_dim, d_kc, d_vc, d_att + 80u * q_dim,
                     1u, 80u, nullptr, n_heads, n_kv_heads, head_dim,
-                    true, window, ring_cap, false, nullptr);
+                    is_swa, window, ring_cap, false, nullptr);
                 CUDA_OK(cudaMemcpy(gpu_rb.data(), d_att + 80u * q_dim, q_dim * 4, cudaMemcpyDeviceToHost));
                 std::vector<float> ref80(ref_att.begin() + 80 * q_dim, ref_att.begin() + 81 * q_dim);
                 const double c_rb = cosine_sim(ref80, gpu_rb);
-                printf("  muse SWA ring rollback safety cos=%.6f\n", c_rb);
-                CHECK(c_rb >= 0.9999, "SWA ring_cap=window+64 prevents speculative clobber");
+                printf("  muse B=1 decode (swa=%d) cos=%.6f\n", int(is_swa), c_rb);
+                CHECK(c_rb >= 0.9999, "muse B=1 decode & SWA rollback safety");
             }
 
             cudaFree(d_pos);
@@ -384,7 +399,7 @@ static void test_gemm_m16_and_wide_q4k() {
         for (uint32_t r = 0; r < out_r; r++) {
             dequant_row(GGML_Q4_K, h_w.data() + r * row_b, h_w_f32.data() + r * in_c, in_c);
         }
-        for (uint32_t B : {1u, 5u, 12u, 16u, 32u, 70u}) {
+        for (uint32_t B : {1u, 5u, 8u, 12u, 16u, 32u, 70u, 140u}) {
             std::vector<float> h_x(B * in_c), h_ref(B * out_r, 0.0f), h_gpu(B * out_r);
             for (auto& x : h_x) x = dist(rng);
             for (uint32_t t = 0; t < B; t++) {
@@ -408,6 +423,17 @@ static void test_gemm_m16_and_wide_q4k() {
             const double cs = cosine_sim(h_ref, h_gpu);
             printf("  Q4_K wide (in_cols=%u) B=%u: cos=%.6f\n", in_c, B, cs);
             CHECK(cs >= 0.9995, "Q4_K wide ffn_down parity");
+
+            // Verify launch_prepare_x_q8_1 + launch_gemm_q_preq matches launch_gemm_q bit-for-bit!
+            if (cu::gemm_q_uses_q8_1(GGML_Q4_K, in_c, B)) {
+                std::vector<float> h_preq(B * out_r, 0.0f);
+                CUDA_OK(cudaMemset(d_y, 0, h_preq.size() * 4));
+                const bool pq = cu::launch_prepare_x_q8_1(d_x, in_c, B, nullptr);
+                CHECK(pq, "launch_prepare_x_q8_1 returns true for Q4_K");
+                cu::launch_gemm_q_preq(GGML_Q4_K, d_w, d_x, d_y, out_r, in_c, B, nullptr, pq);
+                CUDA_OK(cudaMemcpy(h_preq.data(), d_y, h_preq.size() * 4, cudaMemcpyDeviceToHost));
+                CHECK(max_abs_diff(h_gpu, h_preq) == 0.0f, "launch_gemm_q_preq exact bitwise match");
+            }
             cudaFree(d_w); cudaFree(d_x); cudaFree(d_y);
         }
     }
@@ -660,6 +686,64 @@ static void test_dflash2_kernels() {
             const float mad = max_abs_diff(ref_scores, gpu_scores);
             printf("  dflash2 selector lattice (softcap_post=%d): max_abs=%.2e\n", int(softcap_post), mad);
             CHECK(mad < 1e-4f, "dflash2 selector lattice scores exact parity");
+
+            // Verify 1-warp GPU greedy lattice walk matches CPU walk (both p_min=0 and p_min=0.4)!
+            int32_t* d_walk_out = nullptr;
+            CUDA_OK(cudaMalloc(&d_walk_out, B * sizeof(int32_t)));
+            for (float p_min : {0.0f, 0.4f}) {
+                cu::launch_dflash2_lattice_walk_greedy(
+                    d_cands, d_scores, B - 1u, top_k, p_min, vocab, d_walk_out, nullptr);
+                std::vector<int32_t> gpu_walk(B, 0);
+                CUDA_OK(cudaMemcpy(gpu_walk.data(), d_walk_out, B * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                std::vector<int32_t> ref_walk;
+                uint32_t pred = 0u;
+                for (uint32_t i = 0u; i < B - 1u; i++) {
+                    const float* sc = gpu_scores.data() + (size_t(i) * top_k + pred) * top_k;
+                    uint32_t best_k = 0u;
+                    for (uint32_t k = 1u; k < top_k; k++) {
+                        if (sc[k] > sc[best_k]) best_k = k;
+                    }
+                    if (p_min > 0.0f) {
+                        float sum = 0.0f;
+                        for (uint32_t k = 0u; k < top_k; k++) sum += std::exp(sc[k] - sc[best_k]);
+                        if (1.0f / sum < p_min) break;
+                    }
+                    pred = best_k;
+                    ref_walk.push_back(gpu_cands[size_t(i) * top_k + best_k]);
+                }
+                CHECK(uint32_t(gpu_walk[0]) == ref_walk.size(), "gpu lattice walk count matches CPU");
+                bool tok_match = (uint32_t(gpu_walk[0]) == ref_walk.size());
+                for (size_t i = 0; i < ref_walk.size() && tok_match; i++) {
+                    if (gpu_walk[1 + i] != ref_walk[i]) tok_match = false;
+                }
+                CHECK(tok_match, "gpu lattice walk tokens match CPU verbatim");
+            }
+            cudaFree(d_walk_out);
+        }
+
+        // 4. Verify MoE GPU router handles NaN logits safely without negative/NaN weights
+        {
+            const uint32_t E = 256, K = 8;
+            std::vector<float> h_rlog(E, std::numeric_limits<float>::quiet_NaN());
+            h_rlog[7] = 2.0f;
+            h_rlog[42] = 5.0f;
+            float *d_rlog = nullptr, *d_rw = nullptr;
+            uint32_t* d_ri = nullptr;
+            CUDA_OK(cudaMalloc(&d_rlog, E * sizeof(float)));
+            CUDA_OK(cudaMalloc(&d_rw, K * sizeof(float)));
+            CUDA_OK(cudaMalloc(&d_ri, K * sizeof(uint32_t)));
+            CUDA_OK(cudaMemcpy(d_rlog, h_rlog.data(), E * sizeof(float), cudaMemcpyHostToDevice));
+            cu::launch_moe_route(d_rlog, d_ri, d_rw, E, K, true, nullptr);
+            std::vector<uint32_t> h_ri(K);
+            std::vector<float> h_rw(K);
+            CUDA_OK(cudaMemcpy(h_ri.data(), d_ri, K * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(h_rw.data(), d_rw, K * sizeof(float), cudaMemcpyDeviceToHost));
+            bool ok_router = (h_ri[0] == 42u && h_ri[1] == 7u);
+            for (uint32_t j = 0; j < K; j++) {
+                if (!std::isfinite(h_rw[j]) || h_rw[j] < 0.0f) ok_router = false;
+            }
+            CHECK(ok_router, "moe router handles NaN logits with finite non-negative weights");
+            cudaFree(d_rlog); cudaFree(d_rw); cudaFree(d_ri);
         }
 
         cudaFree(d_logits); cudaFree(d_gate); cudaFree(d_prev); cudaFree(d_next);
@@ -1008,7 +1092,42 @@ static void test_muse_engine_e2e_synthetic() {
         });
     CHECK(!topk_out.empty() && topk_out[0] == after_snap[1], "e2e topk speculative verify matches greedy");
 
-    // 6. Synthetic long-context populate
+    // 6. DFlash-2 desync fallback to N-gram + automatic resync after sliding_window tokens
+    {
+        StateSnapshot desync_snap = snap;
+        desync_snap.dflash_valid = 0u;
+        desync_snap.dflash_k.clear();
+        desync_snap.dflash_v.clear();
+        desync_snap.dflash_ring_pos.clear();
+
+        // Build 40-token greedy reference starting from snap (> win=32 to trigger full DFlash resync)
+        eng.restore_snapshot(snap);
+        int32_t rt = after_snap[0];
+        std::vector<int32_t> long_ref = {rt};
+        for (int i = 1; i < 40; i++) {
+            rt = eng.forward_token(rt, true);
+            long_ref.push_back(rt);
+        }
+
+        // Restore without DFlash state -> starts desynced (N-gram fallback), injects tokens, then auto-resyncs DFlash-2!
+        eng.restore_snapshot(desync_snap);
+        eng.reset_stats();
+        int32_t dt = long_ref[0];
+        std::vector<int32_t> resync_gen = {dt};
+        while (resync_gen.size() < long_ref.size()) {
+            uint32_t rem = uint32_t(long_ref.size() - resync_gen.size());
+            auto out = eng.forward_speculative_greedy(dt, std::min<uint32_t>(eng.max_spec_emit(), rem));
+            CHECK(!out.empty(), "e2e desynced spec emitted >= 1 token");
+            for (int32_t x : out) {
+                resync_gen.push_back(x);
+                dt = x;
+            }
+        }
+        CHECK(resync_gen == long_ref, "e2e desynced N-gram fallback + DFlash-2 auto-resync matches greedy 100%");
+        CHECK(eng.stats().mtp_drafted > 0, "e2e DFlash-2 resumed drafting after sliding_window tokens");
+    }
+
+    // 7. Synthetic long-context populate
     eng.reset();
     eng.populate_synthetic_context(128u);
     CHECK(eng.pos() == 128u, "e2e populate_synthetic_context sets pos=128");

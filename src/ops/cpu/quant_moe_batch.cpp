@@ -322,7 +322,7 @@ static inline void dot_iq4_xs_q8_k_t(const BlockIq4Xs* __restrict b,
                                ls1 * (int32_t(bs[ib * 2 + 2]) + int32_t(bs[ib * 2 + 3]));
                 __m512i x64 = _mm512_loadu_si512(
                     reinterpret_cast<const __m512i*>(q8_ptrs[t][i].qs + ib * 32));
-                __m512i p32 = _mm512_dpbusd_epi32(zero, w64, x64);
+                __m512i p32 = dpbusd_epi32_compat(zero, w64, x64);
                 sum_acc[t] = _mm512_add_epi32(sum_acc[t], _mm512_mullo_epi32(p32, scv));
             }
             qs += 32;
@@ -499,7 +499,7 @@ static inline void dot4_iq4_xs_q8_k_m(const uint8_t* __restrict base, size_t row
                     _mm512_castsi256_si512(_mm256_set1_epi32(sc16[r][g * 2 + 0])),
                     _mm256_set1_epi32(sc16[r][g * 2 + 1]), 1);
                 for (uint32_t t = 0; t < M; t++) {
-                    a[r][t] = _mm512_add_epi32(a[r][t], _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w64, vx[t]), scv));
+                    a[r][t] = _mm512_add_epi32(a[r][t], _mm512_mullo_epi32(dpbusd_epi32_compat(zero, w64, vx[t]), scv));
                 }
             }
         }
@@ -995,28 +995,28 @@ static inline void gemm_4x4_iq4xs_vnni(const BlockIq4Xs* __restrict wp, size_t r
                 __m512i vx3 = _mm512_loadu_si512(x3 + g * 64);
 
                 __m512i vw = _mm512_load_si512(wbuf[0] + g * 64); __m512i sc = scv_buf[0][g];
-                a00 = _mm512_add_epi32(a00, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx0), sc));
-                a01 = _mm512_add_epi32(a01, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx1), sc));
-                a02 = _mm512_add_epi32(a02, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx2), sc));
-                a03 = _mm512_add_epi32(a03, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx3), sc));
+                a00 = _mm512_add_epi32(a00, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx0), sc));
+                a01 = _mm512_add_epi32(a01, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx1), sc));
+                a02 = _mm512_add_epi32(a02, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx2), sc));
+                a03 = _mm512_add_epi32(a03, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx3), sc));
 
                 vw = _mm512_load_si512(wbuf[1] + g * 64); sc = scv_buf[1][g];
-                a10 = _mm512_add_epi32(a10, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx0), sc));
-                a11 = _mm512_add_epi32(a11, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx1), sc));
-                a12 = _mm512_add_epi32(a12, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx2), sc));
-                a13 = _mm512_add_epi32(a13, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx3), sc));
+                a10 = _mm512_add_epi32(a10, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx0), sc));
+                a11 = _mm512_add_epi32(a11, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx1), sc));
+                a12 = _mm512_add_epi32(a12, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx2), sc));
+                a13 = _mm512_add_epi32(a13, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx3), sc));
 
                 vw = _mm512_load_si512(wbuf[2] + g * 64); sc = scv_buf[2][g];
-                a20 = _mm512_add_epi32(a20, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx0), sc));
-                a21 = _mm512_add_epi32(a21, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx1), sc));
-                a22 = _mm512_add_epi32(a22, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx2), sc));
-                a23 = _mm512_add_epi32(a23, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx3), sc));
+                a20 = _mm512_add_epi32(a20, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx0), sc));
+                a21 = _mm512_add_epi32(a21, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx1), sc));
+                a22 = _mm512_add_epi32(a22, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx2), sc));
+                a23 = _mm512_add_epi32(a23, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx3), sc));
 
                 vw = _mm512_load_si512(wbuf[3] + g * 64); sc = scv_buf[3][g];
-                a30 = _mm512_add_epi32(a30, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx0), sc));
-                a31 = _mm512_add_epi32(a31, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx1), sc));
-                a32 = _mm512_add_epi32(a32, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx2), sc));
-                a33 = _mm512_add_epi32(a33, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, vw, vx3), sc));
+                a30 = _mm512_add_epi32(a30, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx0), sc));
+                a31 = _mm512_add_epi32(a31, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx1), sc));
+                a32 = _mm512_add_epi32(a32, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx2), sc));
+                a33 = _mm512_add_epi32(a33, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, vw, vx3), sc));
             }
             __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xbs_blk + (c + 0) * 8));
             __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xbs_blk + (c + 1) * 8));
@@ -1039,10 +1039,10 @@ static inline void gemm_4x4_iq4xs_vnni(const BlockIq4Xs* __restrict wp, size_t r
             __m512i r0 = zero, r1 = zero, r2 = zero, r3 = zero;
             for (int g = 0; g < 4; g++) {
                 __m512i vx0 = _mm512_loadu_si512(x0 + g * 64);
-                r0 = _mm512_add_epi32(r0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, _mm512_load_si512(wbuf[0] + g * 64), vx0), scv_buf[0][g]));
-                r1 = _mm512_add_epi32(r1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, _mm512_load_si512(wbuf[1] + g * 64), vx0), scv_buf[1][g]));
-                r2 = _mm512_add_epi32(r2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, _mm512_load_si512(wbuf[2] + g * 64), vx0), scv_buf[2][g]));
-                r3 = _mm512_add_epi32(r3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, _mm512_load_si512(wbuf[3] + g * 64), vx0), scv_buf[3][g]));
+                r0 = _mm512_add_epi32(r0, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, _mm512_load_si512(wbuf[0] + g * 64), vx0), scv_buf[0][g]));
+                r1 = _mm512_add_epi32(r1, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, _mm512_load_si512(wbuf[1] + g * 64), vx0), scv_buf[1][g]));
+                r2 = _mm512_add_epi32(r2, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, _mm512_load_si512(wbuf[2] + g * 64), vx0), scv_buf[2][g]));
+                r3 = _mm512_add_epi32(r3, _mm512_mullo_epi32(dpbusd_epi32_compat(zero, _mm512_load_si512(wbuf[3] + g * 64), vx0), scv_buf[3][g]));
             }
             alignas(16) int32_t sums[4], bval[4];
             _mm_store_si128(reinterpret_cast<__m128i*>(sums), hsum4_epi32(r0, r1, r2, r3));
@@ -1358,7 +1358,10 @@ void moe_cpu_experts_batch(
     if (((hidden & 255u) == 0) && ((ff & 255u) == 0) && hidden > 0 && ff > 0) {
         // 1. Bucket tasks by expert_id into CSR
         uint32_t counts[256] = {};
-        for (uint32_t i = 0; i < n_tasks; i++) counts[tasks[i].expert_id]++;
+        for (uint32_t i = 0; i < n_tasks; i++) {
+            F8_CHECK(tasks[i].expert_id < 256u, "moe_cpu_experts_batch: expert_id exceeds 256");
+            counts[tasks[i].expert_id]++;
+        }
         uint32_t offsets[257];
         offsets[0] = 0;
         uint32_t active_eids[256];
@@ -1725,6 +1728,8 @@ void moe_cpu_experts_batch(
         }
 
         const uint32_t total_ff = n_active_e * ff;
+        const uint32_t gu_grain = (total_ff <= 1024u) ? 16u : 32u;
+        const uint32_t chunks_per_256_m1 = (256u / gu_grain) - 1u;
         auto run_gu = [&](uint32_t b0, uint32_t b1) {
             float g_buf[4][32], u_buf[4][32], tmp4[4][4], tmp1[4];
             uint32_t idx = b0;
@@ -1788,10 +1793,10 @@ void moe_cpu_experts_batch(
                             silu_mul_avx512(g_buf[k], u_buf[k], act_all.data() + size_t(p0 + c0 + k) * ff + rs, sc);
                         }
                     }
-                    if (fuse_act_q && (rs & 31u) == 0 && sc == 32) {
+                    if (fuse_act_q && (rs & (gu_grain - 1u)) == 0 && sc == gu_grain) {
                         const uint32_t fbi = rs >> 8;
                         const uint32_t bi = ai * f_nb + fbi;
-                        if (blk_done[bi].fetch_add(1, std::memory_order_acq_rel) == 7) {
+                        if (blk_done[bi].fetch_add(1, std::memory_order_acq_rel) == chunks_per_256_m1) {
                             const uint32_t base_r = rs & ~255u;
                             for (uint32_t c = 0; c < cnt; c++) {
                                 const uint32_t p = p0 + c;
@@ -1804,7 +1809,7 @@ void moe_cpu_experts_batch(
                 idx += (r_end - r0);
             }
         };
-        if (mt) pool->parallel_for_dynamic(total_ff, 32, run_gu);
+        if (mt) pool->parallel_for_dynamic(total_ff, gu_grain, run_gu);
         else run_gu(0, total_ff);
 
         if (!fuse_act_q) {
@@ -1883,24 +1888,52 @@ void moe_cpu_experts_batch(
     }
 #endif
     std::memset(Y_out, 0, size_t(B) * hidden * sizeof(float));
-    std::vector<float> act_f(ff);
-    for (uint32_t i = 0; i < n_tasks; i++) {
-        const uint32_t eid = tasks[i].expert_id;
-        const float* xt = X + size_t(tasks[i].tok_idx) * hidden;
-        float* yt = Y_out + size_t(tasks[i].tok_idx) * hidden;
-        const float w = tasks[i].weight;
-        const uint8_t* gp = g_base + size_t(eid) * g_exp;
-        const uint8_t* up = u_base + size_t(eid) * u_exp;
-        const uint8_t* dp = d_base + size_t(eid) * d_exp;
-        for (uint32_t r = 0; r < ff; r++) {
-            float g = vec_dot_q(gate_type, gp + size_t(r) * g_row, xt, hidden);
-            float u = vec_dot_q(up_type, up + size_t(r) * u_row, xt, hidden);
-            act_f[r] = silu(g) * u;
+    const bool mt_fb = (pool != nullptr && pool->size() > 1);
+    std::vector<float> act_all(size_t(n_tasks) * ff);
+    auto run_fb_gu = [&](uint32_t b0, uint32_t b1) {
+        for (uint32_t idx = b0; idx < b1; idx++) {
+            const uint32_t i = idx / ff;
+            const uint32_t r = idx % ff;
+            const uint32_t eid = tasks[i].expert_id;
+            const float* xt = X + size_t(tasks[i].tok_idx) * hidden;
+            const uint8_t* gp = g_base + size_t(eid) * g_exp;
+            const uint8_t* up = u_base + size_t(eid) * u_exp;
+            const float g = vec_dot_q(gate_type, gp + size_t(r) * g_row, xt, hidden);
+            const float u = vec_dot_q(up_type, up + size_t(r) * u_row, xt, hidden);
+            act_all[idx] = silu(g) * u;
         }
-        for (uint32_t r = 0; r < hidden; r++) {
-            yt[r] += w * vec_dot_q(down_type, dp + size_t(r) * d_row, act_f.data(), ff);
+    };
+    const uint64_t total_gu64 = uint64_t(n_tasks) * ff;
+    if (mt_fb && total_gu64 <= uint64_t(std::numeric_limits<uint32_t>::max())) {
+        pool->parallel_for_dynamic(uint32_t(total_gu64), 16, run_fb_gu);
+    } else {
+        for (uint32_t i = 0; i < n_tasks; i++) {
+            const uint32_t eid = tasks[i].expert_id;
+            const float* xt = X + size_t(tasks[i].tok_idx) * hidden;
+            const uint8_t* gp = g_base + size_t(eid) * g_exp;
+            const uint8_t* up = u_base + size_t(eid) * u_exp;
+            float* af = act_all.data() + size_t(i) * ff;
+            for (uint32_t r = 0; r < ff; r++) {
+                const float g = vec_dot_q(gate_type, gp + size_t(r) * g_row, xt, hidden);
+                const float u = vec_dot_q(up_type, up + size_t(r) * u_row, xt, hidden);
+                af[r] = silu(g) * u;
+            }
         }
     }
+    auto run_fb_down = [&](uint32_t b0, uint32_t b1) {
+        for (uint32_t i = 0; i < n_tasks; i++) {
+            const uint32_t eid = tasks[i].expert_id;
+            const float w = tasks[i].weight;
+            const uint8_t* dp = d_base + size_t(eid) * d_exp;
+            const float* af = act_all.data() + size_t(i) * ff;
+            float* yt = Y_out + size_t(tasks[i].tok_idx) * hidden;
+            for (uint32_t r = b0; r < b1; r++) {
+                yt[r] += w * vec_dot_q(down_type, dp + size_t(r) * d_row, af, ff);
+            }
+        }
+    };
+    if (mt_fb) pool->parallel_for_dynamic(hidden, 32, run_fb_down);
+    else run_fb_down(0, hidden);
 }
 
 

@@ -536,6 +536,46 @@ void Tokenizer::encode_plain(const std::string& text, std::vector<int32_t>& out)
     encode_plain_view(*this, text, out, remapped, tmp_key, syms, heap_buf);
 }
 
+void Tokenizer::rebuild_special_index() const {
+    SpecialIndex idx;
+    std::array<uint32_t, 256> counts{};
+    size_t total_special = 0;
+    for (const auto& [tok, id] : special) {
+        if (tok.empty()) continue;
+        counts[static_cast<unsigned char>(tok[0])]++;
+        total_special++;
+    }
+    uint32_t distinct_first = 0;
+    for (size_t b = 0; b < 256; b++) {
+        idx.offsets[b + 1] = idx.offsets[b] + counts[b];
+        if (counts[b] > 0) {
+            idx.has_first[b] = 1;
+            idx.single_first = int(b);
+            distinct_first++;
+        }
+    }
+    if (distinct_first != 1) idx.single_first = -1;
+    idx.entries.resize(total_special);
+    std::array<uint32_t, 256> fill{};
+    for (const auto& [tok, id] : special) {
+        if (tok.empty()) continue;
+        const unsigned char c0 = static_cast<unsigned char>(tok[0]);
+        idx.entries[idx.offsets[c0] + fill[c0]++] = {tok, id};
+    }
+    for (size_t b = 0; b < 256; b++) {
+        if (counts[b] > 1) {
+            auto beg = idx.entries.begin() + idx.offsets[b];
+            auto end = idx.entries.begin() + idx.offsets[b + 1];
+            std::sort(beg, end, [](const SpecialEntry& x, const SpecialEntry& y) {
+                return x.tok.size() > y.tok.size();
+            });
+        }
+    }
+    idx.built_for_size = special.size();
+    idx.valid = true;
+    special_index_ = std::move(idx);
+}
+
 void Tokenizer::encode_append(const std::string& text, bool allow_special,
                               std::vector<int32_t>& out) const {
     if (text.empty()) return;
@@ -555,52 +595,13 @@ void Tokenizer::encode_append(const std::string& text, bool allow_special,
         return;
     }
 
-    // Build compact first-byte-bucketed table sorted by descending length per bucket.
-    struct SpecialEntry {
-        std::string_view tok;
-        int32_t id;
-    };
-    std::array<uint32_t, 256> counts{};
-    size_t total_special = 0;
-    for (const auto& [tok, id] : special) {
-        if (tok.empty()) continue;
-        counts[static_cast<unsigned char>(tok[0])]++;
-        total_special++;
+    if (!special_index_.valid || special_index_.built_for_size != special.size()) {
+        rebuild_special_index();
     }
-    if (total_special == 0) {
+    const SpecialIndex& idx = special_index_;
+    if (idx.entries.empty()) {
         encode_plain_view(*this, text, out, remapped, tmp_key, syms, heap_buf);
         return;
-    }
-
-    std::array<uint32_t, 257> offsets{};
-    std::array<uint8_t, 256> has_first{};
-    int single_first = -1;
-    uint32_t distinct_first = 0;
-    for (size_t b = 0; b < 256; b++) {
-        offsets[b + 1] = offsets[b] + counts[b];
-        if (counts[b] > 0) {
-            has_first[b] = 1;
-            single_first = int(b);
-            distinct_first++;
-        }
-    }
-    if (distinct_first != 1) single_first = -1;
-
-    std::vector<SpecialEntry> entries(total_special);
-    std::array<uint32_t, 256> fill{};
-    for (const auto& [tok, id] : special) {
-        if (tok.empty()) continue;
-        const unsigned char c0 = static_cast<unsigned char>(tok[0]);
-        entries[offsets[c0] + fill[c0]++] = {tok, id};
-    }
-    for (size_t b = 0; b < 256; b++) {
-        if (counts[b] > 1) {
-            auto beg = entries.begin() + offsets[b];
-            auto end = entries.begin() + offsets[b + 1];
-            std::sort(beg, end, [](const SpecialEntry& x, const SpecialEntry& y) {
-                return x.tok.size() > y.tok.size();
-            });
-        }
     }
 
     // Single-pass scan matching leftmost, longest special token at each position.
@@ -609,21 +610,21 @@ void Tokenizer::encode_append(const std::string& text, bool allow_special,
     size_t cursor = 0;
     size_t i = 0;
     while (i < n) {
-        if (single_first >= 0) {
-            const void* p = std::memchr(data + i, single_first, n - i);
+        if (idx.single_first >= 0) {
+            const void* p = std::memchr(data + i, idx.single_first, n - i);
             if (!p) break;
             i = size_t(static_cast<const char*>(p) - data);
         } else {
-            while (i < n && !has_first[static_cast<unsigned char>(data[i])]) i++;
+            while (i < n && !idx.has_first[static_cast<unsigned char>(data[i])]) i++;
             if (i >= n) break;
         }
         const unsigned char c0 = static_cast<unsigned char>(data[i]);
-        const uint32_t b0 = offsets[c0];
-        const uint32_t b1 = offsets[c0 + 1];
+        const uint32_t b0 = idx.offsets[c0];
+        const uint32_t b1 = idx.offsets[c0 + 1];
         const size_t rem = n - i;
         bool matched = false;
         for (uint32_t k = b0; k < b1; k++) {
-            const SpecialEntry& e = entries[k];
+            const SpecialEntry& e = idx.entries[k];
             if (e.tok.size() <= rem &&
                 (e.tok.size() == 1 ||
                  std::memcmp(data + i + 1, e.tok.data() + 1, e.tok.size() - 1) == 0)) {
@@ -677,11 +678,17 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
 
 Tokenizer Tokenizer::from_json(const json::Value& v) {
     Tokenizer t;
+    constexpr int64_t kMaxVocabId = 10000000;
     const json::Value& model = v.at("model");
     F8_CHECK(model.at("type").s == "BPE", "only BPE tokenizers supported");
-    for (const auto& [tok, id] : model.at("vocab").obj)
-        t.vocab[tok] = int32_t(id.as_int());
-    t.id_to_token.resize(t.vocab.size());
+    int64_t max_id = -1;
+    for (const auto& [tok, id] : model.at("vocab").obj) {
+        const int64_t raw_id = id.as_int();
+        F8_CHECK(raw_id >= 0 && raw_id < kMaxVocabId, "tokenizer: vocab id out of range");
+        t.vocab[tok] = int32_t(raw_id);
+        if (raw_id > max_id) max_id = raw_id;
+    }
+    if (max_id >= 0) t.id_to_token.resize(size_t(max_id) + 1u);
     for (const auto& [tok, id] : t.vocab)
         t.id_to_token[size_t(id)] = tok;
 
@@ -694,11 +701,13 @@ Tokenizer Tokenizer::from_json(const json::Value& v) {
     if (const json::Value* added = v.find("added_tokens")) {
         for (const auto& at : added->arr) {
             if (!at.at("special").b) continue;
-            int32_t id = int32_t(at.at("id").as_int());
+            const int64_t raw_id = at.at("id").as_int();
+            F8_CHECK(raw_id >= 0 && raw_id < kMaxVocabId, "tokenizer: added_token id out of range");
+            const int32_t id = int32_t(raw_id);
             const std::string& content = at.at("content").s;
             t.special[content] = id;
             if (size_t(id) >= t.id_to_token.size())
-                t.id_to_token.resize(size_t(id) + 1);
+                t.id_to_token.resize(size_t(id) + 1u);
             t.id_to_token[size_t(id)] = content;
         }
     }
@@ -709,6 +718,7 @@ Tokenizer Tokenizer::from_json(const json::Value& v) {
             if (it != t.special.end()) t.eos_id = it->second;
         }
     }
+    t.rebuild_special_index();
     return t;
 }
 
@@ -777,6 +787,7 @@ Tokenizer Tokenizer::from_gguf(const GgufFile& g) {
         t.pre_kind = PreTokenizerKind::Qwen2;
         t.ignore_merges = true;
     }
+    t.rebuild_special_index();
     return t;
 }
 
