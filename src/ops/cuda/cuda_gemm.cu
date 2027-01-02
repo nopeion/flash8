@@ -105,10 +105,7 @@ __global__ void k_convert_f32_to_f16_scalar(const float* __restrict__ src,
                                             uint16_t* __restrict__ dst, uint32_t n) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    __half h = __float2half_rn(src[i]);
-    uint16_t bits;
-    memcpy(&bits, &h, 2);
-    dst[i] = bits;
+    dst[i] = d_float_to_half(src[i]);
 }
 
 void launch_convert_f32_to_f16(const float* d_src, uint16_t* d_dst,

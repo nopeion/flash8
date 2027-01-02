@@ -76,10 +76,7 @@ __device__ __forceinline__ void d_store_kv_warp(float v, uint32_t lane,
         const uint32_t q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 16);
         DBlockQ4_0* dst = reinterpret_cast<DBlockQ4_0*>(dst_row) + blk_idx;
         if (lane == 0u) {
-            __half h = __float2half(d);
-            uint16_t bits;
-            memcpy(&bits, &h, 2);
-            dst->d = bits;
+            dst->d = d_float_to_half(d);
         }
         if (lane < 16u) {
             dst->qs[lane] = uint8_t((q & 0xFu) | ((q_hi & 0xFu) << 4));
@@ -89,10 +86,7 @@ __device__ __forceinline__ void d_store_kv_warp(float v, uint32_t lane,
         const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
         DBlockQ8_0* dst = reinterpret_cast<DBlockQ8_0*>(dst_row) + blk_idx;
         if (lane == 0u) {
-            __half h = __float2half(d);
-            uint16_t bits;
-            memcpy(&bits, &h, 2);
-            dst->d = bits;
+            dst->d = d_float_to_half(d);
         }
         const int q = max(-127, min(127, __float2int_rn(v * id)));
         dst->qs[lane] = int8_t(q);

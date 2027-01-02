@@ -104,9 +104,10 @@ __device__ __forceinline__ float d_softplus(float x) {
     return x > 20.0f ? x : log1pf(__expf(x));
 }
 __device__ __forceinline__ float d_half_to_float(uint16_t bits) {
-    __half h;
-    memcpy(&h, &bits, 2);
-    return __half2float(h);
+    return __half2float(__ushort_as_half(bits));
+}
+__device__ __forceinline__ uint16_t d_float_to_half(float x) {
+    return __half_as_ushort(__float2half_rn(x));
 }
 __device__ __forceinline__ float d_bf16_to_float(uint16_t bits) {
     return __int_as_float(uint32_t(bits) << 16);
@@ -254,18 +255,25 @@ __device__ __forceinline__ void d_rope_sincos(int32_t pos, uint32_t d,
     }
 }
 
-#pragma pack(push, 1)
+// Naturally 2-byte aligned quant blocks (zero padding, even byte sizes).
+// Avoid #pragma pack(1): NVCC 13.0 with GCC 13 miscompiles packed uint16_t
+// stores on alignof==1 structs by dropping the low byte to 0x00.
 struct DBlockQ8_0 { uint16_t d; int8_t qs[32]; };
 struct DBlockQ4_0 { uint16_t d; uint8_t qs[16]; };
-static_assert(sizeof(DBlockQ4_0) == 18, "DBlockQ4_0 must be 18 bytes");
 struct DBlockQ4_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; };
 struct DBlockQ5_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
-static_assert(sizeof(DBlockQ5_K) == 176, "DBlockQ5_K must be 176 bytes");
 struct DBlockQ6_K { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; };
 struct DBlockIq4Nl { uint16_t d; uint8_t qs[16]; };
 struct DBlockIq4Xs { uint16_t d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; };
 struct DBlockIq3S { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t signs[32]; uint8_t scales[4]; };
-#pragma pack(pop)
+static_assert(sizeof(DBlockQ8_0)  == 34  && alignof(DBlockQ8_0)  == 2, "DBlockQ8_0 layout");
+static_assert(sizeof(DBlockQ4_0)  == 18  && alignof(DBlockQ4_0)  == 2, "DBlockQ4_0 layout");
+static_assert(sizeof(DBlockQ4_K)  == 144 && alignof(DBlockQ4_K)  == 2, "DBlockQ4_K layout");
+static_assert(sizeof(DBlockQ5_K)  == 176 && alignof(DBlockQ5_K)  == 2, "DBlockQ5_K layout");
+static_assert(sizeof(DBlockQ6_K)  == 210 && alignof(DBlockQ6_K)  == 2, "DBlockQ6_K layout");
+static_assert(sizeof(DBlockIq4Nl) == 18  && alignof(DBlockIq4Nl) == 2, "DBlockIq4Nl layout");
+static_assert(sizeof(DBlockIq4Xs) == 136 && alignof(DBlockIq4Xs) == 2, "DBlockIq4Xs layout");
+static_assert(sizeof(DBlockIq3S)  == 110 && alignof(DBlockIq3S)  == 2, "DBlockIq3S layout");
 
 // 40-byte Q8_1 activation block for __dp4a GEMV/GEMM & decode GPU MoE.
 struct alignas(8) DBlockQ8_1 {

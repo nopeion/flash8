@@ -13,10 +13,7 @@ __device__ __forceinline__ float d_warp_all_sum(float v) {
 }
 
 __device__ __forceinline__ uint16_t d_float_to_half_bits(float v) {
-    __half h = __float2half_rn(v);
-    uint16_t bits;
-    memcpy(&bits, &h, sizeof(bits));
-    return bits;
+    return d_float_to_half(v);
 }
 
 __device__ __forceinline__ float2 d_half2_bits_to_float2(uint32_t bits) {

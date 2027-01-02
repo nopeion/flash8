@@ -2126,10 +2126,7 @@ __global__ void k_quantize_q8_0(const float* __restrict__ src, DBlockQ8_0* __res
     float d = amax / 127.0f;
     float id = d > 0.0f ? (1.0f / d) : 0.0f;
     if (lane == 0) {
-        __half h = __float2half(d);
-        uint16_t bits;
-        memcpy(&bits, &h, 2);
-        dst[b].d = bits;
+        dst[b].d = d_float_to_half(d);
     }
     int q = __float2int_rn(v * id);
     q = max(-127, min(127, q));
@@ -2155,10 +2152,7 @@ __global__ void k_quantize_q4_0(const float* __restrict__ src, DBlockQ4_0* __res
     const uint32_t q = uint32_t(max(0, min(15, __float2int_rn(v * id) + 8)));
     const uint32_t q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 16);
     if (lane == 0u) {
-        __half h = __float2half(d);
-        uint16_t bits;
-        memcpy(&bits, &h, 2);
-        dst[b].d = bits;
+        dst[b].d = d_float_to_half(d);
     }
     if (lane < 16u) {
         dst[b].qs[lane] = uint8_t((q & 0xFu) | ((q_hi & 0xFu) << 4));
@@ -2197,10 +2191,7 @@ __global__ void k_quantize_q8_0_to_paged(const float* __restrict__ src_k,
     const uint32_t row_off = (pos & 4095u) * kv_row_bytes;
     DBlockQ8_0* dst = reinterpret_cast<DBlockQ8_0*>((is_v ? v_pages[pg] : k_pages[pg]) + row_off);
     if (lane == 0) {
-        __half h = __float2half(d);
-        uint16_t bits;
-        memcpy(&bits, &h, 2);
-        dst[b].d = bits;
+        dst[b].d = d_float_to_half(d);
     }
     int q = __float2int_rn(v * id);
     q = max(-127, min(127, q));
@@ -2240,10 +2231,7 @@ __global__ void k_quantize_q8_0_kv_direct_dp(const float* __restrict__ src_k,
     const uint32_t slot = (*d_slot_ptr) + t;
     DBlockQ8_0* dst = reinterpret_cast<DBlockQ8_0*>((is_v ? dst_v : dst_k) + size_t(slot) * kv_row_bytes);
     if (lane == 0) {
-        __half h = __float2half(d);
-        uint16_t bits;
-        memcpy(&bits, &h, 2);
-        dst[b].d = bits;
+        dst[b].d = d_float_to_half(d);
     }
     int q = __float2int_rn(v * id);
     q = max(-127, min(127, q));
@@ -2288,10 +2276,7 @@ __global__ void k_quantize_q4_0_to_paged(const float* __restrict__ src_k,
     const uint32_t row_off = (pos & 4095u) * kv_row_bytes;
     DBlockQ4_0* dst = reinterpret_cast<DBlockQ4_0*>((is_v ? v_pages[pg] : k_pages[pg]) + row_off);
     if (lane == 0u) {
-        __half h = __float2half(d);
-        uint16_t bits;
-        memcpy(&bits, &h, 2);
-        dst[b].d = bits;
+        dst[b].d = d_float_to_half(d);
     }
     if (lane < 16u) {
         dst[b].qs[lane] = uint8_t((q & 0xFu) | ((q_hi & 0xFu) << 4));
@@ -2333,10 +2318,7 @@ __global__ void k_quantize_q4_0_kv_direct_dp(const float* __restrict__ src_k,
     const uint32_t slot = (*d_slot_ptr) + t;
     DBlockQ4_0* dst = reinterpret_cast<DBlockQ4_0*>((is_v ? dst_v : dst_k) + size_t(slot) * kv_row_bytes);
     if (lane == 0u) {
-        __half h = __float2half(d);
-        uint16_t bits;
-        memcpy(&bits, &h, 2);
-        dst[b].d = bits;
+        dst[b].d = d_float_to_half(d);
     }
     if (lane < 16u) {
         dst[b].qs[lane] = uint8_t((q & 0xFu) | ((q_hi & 0xFu) << 4));

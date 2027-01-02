@@ -103,10 +103,7 @@ __global__ void k_qsa_pool_key(const float* __restrict__ raw_k4,
         d_rope_sincos(first_pos, j, rotary_dim, theta, cs, sn);
         out_v = buf[j] * sn + buf[d] * cs;
     }
-    __half h = __float2half(out_v);
-    uint16_t bits;
-    memcpy(&bits, &h, 2);
-    pooled_fp16_dst[d] = bits;
+    pooled_fp16_dst[d] = d_float_to_half(out_v);
 }
 
 void launch_qsa_pool_key(const float* d_raw_k4, const float* d_k_norm,
@@ -158,10 +155,7 @@ __global__ void k_qsa_pool_key_q8(const float* __restrict__ raw_k4,
     float sc = amax / 127.0f;
     float isc = sc > 0.0f ? (1.0f / sc) : 0.0f;
     if (lane == 0) {
-        __half h = __float2half(sc);
-        uint16_t bits;
-        memcpy(&bits, &h, 2);
-        pooled_q8_dst[b].d = bits;
+        pooled_q8_dst[b].d = d_float_to_half(sc);
     }
     int q = __float2int_rn(out_v * isc);
     q = max(-127, min(127, q));
@@ -234,10 +228,7 @@ __global__ void k_qsa_idx_tail_update_batch(const float* __restrict__ idx_k_raw,
             float isc = sc > 0.0f ? (1.0f / sc) : 0.0f;
             auto* dst = reinterpret_cast<DBlockQ8_0*>(idx_pool_q8 + size_t(bi) * idx_pool_row_bytes);
             if (lane == 0) {
-                __half h = __float2half(sc);
-                uint16_t bits;
-                memcpy(&bits, &h, 2);
-                dst[b].d = bits;
+                dst[b].d = d_float_to_half(sc);
             }
             int q = __float2int_rn(out_v * isc);
             q = max(-127, min(127, q));
